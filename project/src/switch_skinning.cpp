@@ -8,6 +8,8 @@
 #include <chrono>
 #include <vector>
 #include <cstring>
+#include <cmath>
+#include <cstdlib>
 #include <atomic>
 #include <mutex>
 
@@ -51,6 +53,12 @@ REXCVAR_DEFINE_UINT32(p2_skinning_helper_spin_us, 150, "Prototype2",
     "The skinning helper keeps polling this long after its last chunk before it sleeps (calls come in bursts)");
 REXCVAR_DEFINE_UINT32(p2_skinning_wait_sleep_us, 0, "Prototype2",
     "After 64 yield hints, sleep this many microseconds while the owner waits for skinning helpers; 0 keeps the old yield-only wait");
+REXCVAR_DEFINE_UINT32(p2_skinning_wait_spin_us, 35, "Prototype2",
+    "Bounded cntpct_el0 spin (us) while the owner waits for skinning helpers before Sleep; 0 keeps legacy 64-yield wait");
+REXCVAR_DEFINE_BOOL(p2_skinning_neon_v2, true, "Prototype2",
+    "Pure ARM64 NEON path for approximate skinning (SkinRangeNeon; rollback: false)");
+REXCVAR_DEFINE_UINT32(p2_skinning_neon_v2_verify, 0, "Prototype2",
+    "First N calls compare NEON v2 against legacy Approx Skin and fall back on mismatch");
 // PERF pass 7 (perf_results/pass_6: skinning ~12 % of the simulation thread with one helper on core 3).
 REXCVAR_DEFINE_UINT32(p2_skinning_helpers, 1, "Prototype2",
     "Skinning helper threads: 1 = one helper (previous), 2 = a second helper; calls then split into per-chunk "
@@ -88,6 +96,7 @@ static void p2_skin_priority_ab() {
 
 p2skinpar::Parallel ParallelRunner() {
   const uint32_t min = REXCVAR_GET(p2_skinning_parallel_min);
+  p2skinpar::g_wait_spin_us.store(REXCVAR_GET(p2_skinning_wait_spin_us), std::memory_order_relaxed);
   p2skinpar::g_wait_sleep_us.store(REXCVAR_GET(p2_skinning_wait_sleep_us), std::memory_order_relaxed);
   p2_skin_priority_ab();
   if (min) p2skinpar::Start(int(REXCVAR_GET(p2_skinning_helper_priority)), REXCVAR_GET(p2_skinning_helper_mask),
@@ -106,8 +115,68 @@ p2skinpar::Parallel ParallelRunner() {
 }
 std::atomic<uint32_t> checks{0};
 std::atomic<uint32_t> fast_checks{0};
+std::atomic<uint32_t> neon_v2_checks{0};
 std::atomic<bool> fast_failed{false};
+std::atomic<bool> neon_v2_failed{false};
 std::atomic<bool> failed{false};
+
+inline bool VerifyNeonV2Result(const uint8_t* base, const uint8_t* ref_out, const uint8_t* ref_bbox,
+                               uint32_t out, uint32_t bbox, uint32_t n, bool gpu_normals, uint32_t& fail_k) {
+  auto f32_at = [](const uint8_t* p) {
+    uint32_t u;
+    std::memcpy(&u, p, 4);
+    u = __builtin_bswap32(u);
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto u32_at = [](const uint8_t* p) {
+    uint32_t u;
+    std::memcpy(&u, p, 4);
+    return __builtin_bswap32(u);
+  };
+  const uint32_t bb = bbox & ~15u;
+  float range = 0.0f;
+  for (int q = 0; q < 8; ++q) {
+    const float rv = f32_at(ref_bbox + 4 * q);
+    if (std::isfinite(rv) && std::fabs(rv) < 1e30f) range = std::max(range, std::fabs(rv));
+  }
+  auto close = [range](float x, float y) {
+    return std::fabs(x - y) <= 1e-4f + 1e-5f * std::max(range, std::fabs(y));
+  };
+  for (int q = 0; q < 8; ++q) {
+    if (!close(f32_at(base + bb + 4 * q), f32_at(ref_bbox + 4 * q))) {
+      fail_k = UINT32_MAX;
+      return false;
+    }
+  }
+  auto check_packed = [](uint32_t a, uint32_t b) {
+    if ((a >> 30) != (b >> 30)) return false;
+    for (int s : {0, 10, 20}) {
+      const int32_t ia = int32_t(a << (22 - s)) >> 22;
+      const int32_t ib = int32_t(b << (22 - s)) >> 22;
+      if (std::abs(ia - ib) > 1) return false;
+    }
+    return true;
+  };
+  for (uint32_t k = 0; k < n; ++k) {
+    const uint32_t o = 24u * k;
+    for (int q = 0; q < 4; ++q) {
+      if (!close(f32_at(base + out + o + 4 * q), f32_at(ref_out + o + 4 * q))) {
+        fail_k = k;
+        return false;
+      }
+    }
+    if (!gpu_normals || k + 1 == n) {
+      if (!check_packed(u32_at(base + out + o + 16), u32_at(ref_out + o + 16)) ||
+          !check_packed(u32_at(base + out + o + 20), u32_at(ref_out + o + 20))) {
+        fail_k = k;
+        return false;
+      }
+    }
+  }
+  return true;
+}
 struct Region {
   uint32_t address;
   std::vector<uint8_t> before, reference;
@@ -352,8 +421,42 @@ static REX_FUNC(P2SkinningDispatch) {
             }
           }
         }
-        p2skin::Skin(base, out, input, n, palette, bbox_addr, ctx.r1.u32, uint32_t(ctx.lr), max_index,
-                     ParallelRunner(), true, gpu_normals);
+        const bool use_neon_v2 = REXCVAR_GET(p2_skinning_neon_v2) && !neon_v2_failed.load(std::memory_order_relaxed);
+        const uint32_t verify_v2 = use_neon_v2 ? REXCVAR_GET(p2_skinning_neon_v2_verify) : 0;
+        const uint32_t ticket_v2 =
+            (use_neon_v2 && (input & 15u) == 0 && neon_v2_checks.load(std::memory_order_relaxed) < verify_v2)
+                ? neon_v2_checks.fetch_add(1, std::memory_order_relaxed)
+                : verify_v2;
+        if (ticket_v2 < verify_v2) {
+          std::array<Region, 3> regions;
+          regions[0].Save(base, out, size_t(bytes));
+          regions[1].Save(base, bbox_addr & ~15u, 32);
+          regions[2].Save(base, ctx.r1.u32 - 32, 32);
+          p2skin::Skin(base, out, input, n, palette, bbox_addr, ctx.r1.u32, uint32_t(ctx.lr), max_index,
+                       ParallelRunner(), true, gpu_normals, false);
+          for (auto& region : regions) {
+            region.reference.assign(base + region.address, base + region.address + region.before.size());
+            region.Restore(base);
+          }
+          p2skin::Skin(base, out, input, n, palette, bbox_addr, ctx.r1.u32, uint32_t(ctx.lr), max_index,
+                       ParallelRunner(), true, gpu_normals, true);
+          uint32_t fail_k = 0;
+          const bool ok_stack =
+              std::memcmp(base + regions[2].address, regions[2].reference.data(), regions[2].reference.size()) == 0;
+          if (!ok_stack || !VerifyNeonV2Result(base, regions[0].reference.data(), regions[1].reference.data(),
+                                                out, bbox_addr, n, gpu_normals, fail_k)) {
+            neon_v2_failed.store(true, std::memory_order_relaxed);
+            for (const auto& region : regions)
+              std::memcpy(base + region.address, region.reference.data(), region.reference.size());
+            REXLOG_ERROR("[p2-skin-neon-v2] MISMATCH call={} vertices={} k={} stack_ok={} - restored legacy approx",
+                         ticket_v2 + 1, n, fail_k, ok_stack);
+          } else if (ticket_v2 + 1 == verify_v2) {
+            REXLOG_WARN("[p2-skin-neon-v2] {} calls verified: ok", verify_v2);
+          }
+        } else {
+          p2skin::Skin(base, out, input, n, palette, bbox_addr, ctx.r1.u32, uint32_t(ctx.lr), max_index,
+                       ParallelRunner(), true, gpu_normals, use_neon_v2);
+        }
         publish();
         if (cache) p2skincache::Store(base, key, n, out, bbox_addr);
         if (crowd) p2halfrate::Remember(base, id, n, out, bbox_addr, frame);

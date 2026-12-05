@@ -83,11 +83,11 @@ cross_setup=()
 # Without dl_iterate_phdr NVK keys the on-disk shader cache on "nvk-<version>"
 # alone, so binaries compiled by an older NAK on the SD card would be reused
 # after compiler changes. Key it on the compiler/driver sources instead.
-NVK_BUILD_ID="$(find src/nouveau/compiler src/nouveau/vulkan src/nouveau/nil     src/compiler/nir src/compiler/spirv -type f     \( -name '*.c' -o -name '*.h' -o -name '*.rs' -o -name '*.py' \)     -print0 | LC_ALL=C sort -z | xargs -0 cat | sha1sum | cut -c1-40)"
+NVK_BUILD_ID="${NVK_BUILD_ID_OVERRIDE:-$(find src/nouveau/compiler src/nouveau/vulkan src/nouveau/nil     src/compiler/nir src/compiler/spirv -type f     \( -name '*.c' -o -name '*.h' -o -name '*.rs' -o -name '*.py' \)     -print0 | LC_ALL=C sort -z | xargs -0 cat | sha1sum | cut -c1-40)}"
 echo "NVK build id (shader cache key): $NVK_BUILD_ID"
-# 1.0: the NVK pipeline-state pair cache (patches/mesa-switch.patch, vk_graphics_state.c) is compiled in.
-sed "s/'-D__SWITCH__',/'-D__SWITCH__','-DP2_NVK_DYN_PAIR_CACHE=1',/g" switch_cross_file.txt > /tmp/p2_switch_cross.txt
-grep -q P2_NVK_DYN_PAIR_CACHE /tmp/p2_switch_cross.txt
+# 1.1: Turbo Switch Vulkan v10 flags (patches/mesa-switch.patch) + -fomit-frame-pointer.
+sed "s/'-D__SWITCH__',/'-D__SWITCH__','-DP2_NVK_DYN_PAIR_CACHE=1','-DP2_NVK_FAST_DESC_CBUF=1','-DP2_NVK_FAST_PIPE_STATE=1','-DP2_NVK_FAST_SHADER_FLUSH=1','-DP2_NVK_FAST_FENCE_POLL=1','-DP2_NVK_FAST_DRAW_PATH=1','-DP2_NVK_FAST_SUBMIT=1','-DP2_NVK_FAST_BARRIERS=1','-DP2_NVK_FAST_ROOT_DESC=1','-DP2_NVK_FAST_DYN_HW=1','-DP2_NVK_FAST_CMDBUF=1','-DP2_NVK_FAST_ZCULL=1','-DP2_NVK_FAST_DESC_UPDATE=1','-DP2_NVK_FAST_CMD_RESET=1','-DP2_NVK_DIRECT_ENTRYPOINTS=1','-DP2_NVK_FAST_BIND_PIPELINE=1','-DP2_NVK_FAST_CBUF_XGROUP=1','-DP2_NVK_FAST_BARRIER_DIRECT=1','-DP2_NVK_FAST_SYNC_LOCKLESS=1','-DP2_NVK_FAST_DESC_POOL=1','-DP2_NVK_FAST_DYN_HW_V3=1','-DP2_NVK_FAST_COMPUTE=1','-DP2_NVK_FAST_VA_CACHE=1','-DP2_NVK_FAST_MEM_ALLOC=1',/g; s/'-mtune=cortex-a57',/'-mtune=cortex-a57','-fomit-frame-pointer',/g" switch_cross_file.txt > /tmp/p2_switch_cross.txt
+grep -q P2_NVK_FAST_MEM_ALLOC /tmp/p2_switch_cross.txt
 meson setup builddir-switch "${cross_setup[@]}" \
     --cross-file /tmp/p2_switch_cross.txt \
     --native-file /work/tools/switch/mesa-native.ini \

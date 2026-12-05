@@ -15,6 +15,9 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace p2skin {
 
@@ -288,6 +291,119 @@ inline void SkinRangePositions(uint8_t* base, const simde__m128* rows, const Con
   if (k1 == n && k0 < n) SkinRange<true>(base, rows, c, in, out, std::max(k0, n - 1), n, n, v32, v33);
 }
 
+#if defined(__aarch64__)
+inline float32x4_t LoadBE4LE(const uint8_t* p) {
+  return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+}
+inline void StoreBE4LE(uint8_t* p, float32x4_t v) {
+  vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(v)));
+}
+inline uint32_t Pack2101010WordNeon(float32x4_t v) {
+  static constexpr uint32_t kLoBits[4] = {0x403FFE01u, 0x403FFE01u, 0x403FFE01u, 0x40400000u};
+  static constexpr uint32_t kHiBits[4] = {0x404001FFu, 0x404001FFu, 0x404001FFu, 0x40400003u};
+  static constexpr uint32_t kMask[4] = {0x3FFu, 0x3FFu, 0x3FFu, 0x3u};
+  static constexpr int32_t kShift[4] = {0, 10, 20, 30};
+  const float32x4_t lo = vreinterpretq_f32_u32(vld1q_u32(kLoBits));
+  const float32x4_t hi = vreinterpretq_f32_u32(vld1q_u32(kHiBits));
+  float32x4_t c = vbslq_f32(vcgtq_f32(v, hi), hi, v);
+  c = vbslq_f32(vcltq_f32(c, lo), lo, c);
+  uint32x4_t bits = vandq_u32(vreinterpretq_u32_f32(c), vld1q_u32(kMask));
+  bits = vshlq_u32(bits, vld1q_s32(kShift));
+  return vaddvq_u32(bits);
+}
+
+template <bool PositionsOnly>
+inline void SkinRangeNeon(uint8_t* base, const float32x4_t* rows_le, uint32_t in, uint32_t out,
+                          uint32_t k0, uint32_t k1, uint32_t n, float32x4_t& lo_le, float32x4_t& hi_le) {
+  const uint32x4_t v1023 = vdupq_n_u32(1023u);
+  const float32x4_t v_one = vdupq_n_f32(1.0f);
+  float c3_f;
+  const uint32_t c3_bits = uint32_t(8200 + 14976 * 65536);
+  std::memcpy(&c3_f, &c3_bits, 4);
+  const float32x4_t v_c3 = vdupq_n_f32(c3_f);
+  const float32x4_t v_c4 = vdupq_n_f32(c3_f + c3_f);
+  static constexpr uint32_t kV9Bits[4] = {0x38FF8000u, 0x38FF8000u, 0x38FF8000u, 0x34800000u};
+  const float32x4_t v8_le = vdupq_n_f32(3.0f);
+  const float32x4_t v9_le = vreinterpretq_f32_u32(vld1q_u32(kV9Bits));
+  const uint32x4_t zero_u = vdupq_n_u32(0u);
+
+  auto emit_full = [&](uint32_t k) {
+    const uint32_t r4 = in + 32 * k, r3 = out + 24 * k;
+    const uint32x4_t q0u = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(base + r4)));
+    const uint32x4_t q1u = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(base + uint32_t(r4 + 16))));
+    const float32x4_t q0 = vreinterpretq_f32_u32(q0u);
+    const uint32_t u0 = vgetq_lane_u32(q0u, 3), u1 = vgetq_lane_u32(q1u, 0);
+    const float32x4_t* R0 = &rows_le[(u0 >> 16) * 4];
+    const float32x4_t* R1 = &rows_le[(u0 & 0xFFFFu) * 4];
+    const float32x4_t* R2 = &rows_le[(u1 >> 16) * 4];
+    const float32x4_t* R3 = &rows_le[(u1 & 0xFFFFu) * 4];
+    const uint32x4_t q1s = vextq_u32(q1u, zero_u, 1);
+    const float32x4_t w = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(q1s, 20), v1023)), v_c3);
+    const float w3 = 1.0f - ((vgetq_lane_f32(w, 0) + vgetq_lane_f32(w, 1)) + vgetq_lane_f32(w, 2));
+    const float32x4_t m0 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[0], w, 0), R1[0], w, 1), R2[0], w, 2), R3[0], w3);
+    const float32x4_t m1 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[1], w, 0), R1[1], w, 1), R2[1], w, 2), R3[1], w3);
+    const float32x4_t m2 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[2], w, 0), R1[2], w, 1), R2[2], w, 2), R3[2], w3);
+    const float32x4_t m3 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[3], w, 0), R1[3], w, 1), R2[3], w, 2), R3[3], w3);
+    const float32x4_t pos = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(m3, m0, q0, 0), m1, q0, 1), m2, q0, 2);
+    lo_le = vbslq_f32(vcltq_f32(lo_le, pos), lo_le, pos);
+    hi_le = vbslq_f32(vcgtq_f32(hi_le, pos), hi_le, pos);
+    StoreBE4LE(base + r3, vsetq_lane_f32(1.0f, pos, 3));
+    const float32x4_t nvec = vsubq_f32(vmulq_f32(vcvtq_f32_u32(vandq_u32(q1s, v1023)), v_c4), v_one);
+    const float32x4_t tvec = vsubq_f32(vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(q1s, 10), v1023)), v_c4), v_one);
+    const float32x4_t nrm = vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(m0, nvec, 0), m1, nvec, 1), m2, nvec, 2);
+    const float32x4_t tan = vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(m0, tvec, 0), m1, tvec, 1), m2, tvec, 2);
+    const float dot3 = vaddvq_f32(vsetq_lane_f32(0.0f, vmulq_f32(nrm, nrm), 3));
+    const float inv = 1.0f / __builtin_sqrtf(dot3);
+    const float32x4_t v10 = vfmaq_f32(v8_le, vmulq_n_f32(nrm, inv), v9_le);
+    const float32x4_t v11 = vfmaq_f32(v8_le, vmulq_n_f32(tan, inv), v9_le);
+    const uint32_t wn = Pack2101010WordNeon(v10);
+    const uint32_t wt = Pack2101010WordNeon(v11) | (vgetq_lane_u32(q1u, 1) & 0xC0000000u);
+    if (k + 1 == n) {
+      uint32x4_t tail_u = vreinterpretq_u32_f32(v10);
+      tail_u = vsetq_lane_u32(wn, tail_u, 0);
+      tail_u = vsetq_lane_u32(wt, tail_u, 1);
+      StoreBE4LE(base + uint32_t(r3 + 16), vreinterpretq_f32_u32(tail_u));
+    } else {
+      Store32BE(base + uint32_t(r3 + 16), wn);
+      Store32BE(base + uint32_t(r3 + 20), wt);
+    }
+  };
+
+  if constexpr (PositionsOnly) {
+    const uint32_t stop = std::min(k1, n - 1);
+    uint32_t r4 = in + 32 * k0, r3 = out + 24 * k0;
+    for (uint32_t k = k0; k < stop; ++k, r4 += 32, r3 += 24) {
+      __builtin_prefetch(base + uint32_t(r4 + 256));
+      const uint32x4_t q0u = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(base + r4)));
+      const uint32x4_t q1u = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(base + uint32_t(r4 + 16))));
+      const float32x4_t q0 = vreinterpretq_f32_u32(q0u);
+      const uint32_t u0 = vgetq_lane_u32(q0u, 3), u1 = vgetq_lane_u32(q1u, 0);
+      const float32x4_t* R0 = &rows_le[(u0 >> 16) * 4];
+      const float32x4_t* R1 = &rows_le[(u0 & 0xFFFFu) * 4];
+      const float32x4_t* R2 = &rows_le[(u1 >> 16) * 4];
+      const float32x4_t* R3 = &rows_le[(u1 & 0xFFFFu) * 4];
+      const uint32x4_t q1s = vextq_u32(q1u, zero_u, 1);
+      const float32x4_t w = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(q1s, 20), v1023)), v_c3);
+      const float w3 = 1.0f - ((vgetq_lane_f32(w, 0) + vgetq_lane_f32(w, 1)) + vgetq_lane_f32(w, 2));
+      const float32x4_t m0 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[0], w, 0), R1[0], w, 1), R2[0], w, 2), R3[0], w3);
+      const float32x4_t m1 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[1], w, 0), R1[1], w, 1), R2[1], w, 2), R3[1], w3);
+      const float32x4_t m2 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[2], w, 0), R1[2], w, 1), R2[2], w, 2), R3[2], w3);
+      const float32x4_t m3 = vfmaq_n_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(R0[3], w, 0), R1[3], w, 1), R2[3], w, 2), R3[3], w3);
+      const float32x4_t pos = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(m3, m0, q0, 0), m1, q0, 1), m2, q0, 2);
+      lo_le = vbslq_f32(vcltq_f32(lo_le, pos), lo_le, pos);
+      hi_le = vbslq_f32(vcgtq_f32(hi_le, pos), hi_le, pos);
+      StoreBE4LE(base + r3, vsetq_lane_f32(1.0f, pos, 3));
+    }
+    if (k1 == n && k0 < n) emit_full(n - 1);
+  } else {
+    for (uint32_t k = k0; k < k1; ++k) {
+      __builtin_prefetch(base + uint32_t(in + 32 * k + 256));
+      emit_full(k);
+    }
+  }
+}
+#endif
+
 // out = r3, in = r4, n = r5 (>= 2), palette = r6, bbox = r7, sp = r1, lr = ctx.lr. Guest memory at `base`.
 // `run(n, range)` runs range(k0, k1, v32, v33) over [0, n) and returns the folded bounds (sequential by default;
 // switch_skinning.cpp splits big meshes with a helper thread: same per-vertex operations, min/max fold order
@@ -299,15 +415,12 @@ struct Sequential {
 template <class Run = Sequential>
 inline void Skin(uint8_t* base, uint32_t out, uint32_t in, uint32_t n, uint32_t palette, uint32_t bbox,
                  uint32_t sp, uint32_t lr, uint32_t max_index = UINT32_MAX, const Run& run = Run(), bool approx = false,
-                 bool positions_only = false) {
+                 bool positions_only = false, bool neon_v2 = false) {
   // Prologue and constant helper: the stack words it leaves.
   Store32BE(base + uint32_t(sp - 16), bbox);
   Store32BE(base + uint32_t(sp - 8), lr);
   const uint32_t big = kBig;
   for (int i = 0; i < 4; ++i) Store32BE(base + uint32_t(sp - 32 + 4 * i), big);
-  const Consts c = MakeConsts();
-  simde__m128 v32 = simde_mm_castsi128_ps(ConstBE(big, big, big, big));
-  simde__m128 v33 = simde_mm_sub_ps(c.v0, v32);
 
   // The bone rows the vertices use, loaded (as the original's aligned lvx) and byte-swapped once per call
   // instead of 16 times per vertex. On the stack for up to 128 bones (no thread_local: TLS is a call here).
@@ -317,6 +430,48 @@ inline void Skin(uint8_t* base, uint32_t out, uint32_t in, uint32_t n, uint32_t 
       for (int b = 0; b < 4; ++b)
         max_index = std::max<uint32_t>(max_index, Load16BE(base + uint32_t(in + 32 * k + 12 + 2 * b)));
   }
+#if defined(__aarch64__)
+  if (neon_v2 && approx && (in & 15u) == 0) {
+    float big_f;
+    std::memcpy(&big_f, &big, 4);
+    const float32x4_t c_v0 = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float32x4_t lo_init = vdupq_n_f32(big_f);
+    const float32x4_t hi_init = vsubq_f32(c_v0, lo_init);
+    simde__m128 v32, v33;
+    std::memcpy(&v32, &lo_init, 16);
+    std::memcpy(&v33, &hi_init, 16);
+    float32x4_t stack_rows_le[128 * 4];
+    std::vector<float32x4_t> heap_rows_le;
+    float32x4_t* rows_le = stack_rows_le;
+    if (max_index >= 128) {
+      heap_rows_le.resize(size_t(max_index + 1) * 4);
+      rows_le = heap_rows_le.data();
+    }
+    for (uint32_t i = 0; i <= max_index; ++i) {
+      const uint32_t mb = __builtin_rotateleft32(i, 6) + palette;
+      for (uint32_t r = 0; r < 4; ++r)
+        rows_le[i * 4 + r] = LoadBE4LE(base + (uint32_t(mb + 16 * r) & ~15u));
+    }
+    run(n, [&](uint32_t k0, uint32_t k1, simde__m128& lo, simde__m128& hi) {
+      float32x4_t lo_le, hi_le;
+      std::memcpy(&lo_le, &lo, 16);
+      std::memcpy(&hi_le, &hi, 16);
+      if (positions_only) SkinRangeNeon<true>(base, rows_le, in, out, k0, k1, n, lo_le, hi_le);
+      else SkinRangeNeon<false>(base, rows_le, in, out, k0, k1, n, lo_le, hi_le);
+      std::memcpy(&lo, &lo_le, 16);
+      std::memcpy(&hi, &hi_le, 16);
+    }, v32, v33);
+    float32x4_t lo_final, hi_final;
+    std::memcpy(&lo_final, &v32, 16);
+    std::memcpy(&hi_final, &v33, 16);
+    StoreBE4LE(base + (bbox & ~15u), lo_final);
+    StoreBE4LE(base + (uint32_t(bbox + 16) & ~15u), hi_final);
+    return;
+  }
+#endif
+  const Consts c = MakeConsts();
+  simde__m128 v32 = simde_mm_castsi128_ps(ConstBE(big, big, big, big));
+  simde__m128 v33 = simde_mm_sub_ps(c.v0, v32);
   simde__m128 stack_rows[128 * 4];
   std::vector<simde__m128> heap_rows;
   simde__m128* rows = stack_rows;

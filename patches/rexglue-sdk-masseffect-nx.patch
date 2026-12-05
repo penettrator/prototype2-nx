@@ -1,5 +1,206 @@
+diff --git a/sdk/include/rex/audio/conversion.h b/sdk/include/rex/audio/conversion.h
+index 42cdddb..cb78f72 100644
+--- a/sdk/include/rex/audio/conversion.h
++++ b/sdk/include/rex/audio/conversion.h
+@@ -19,6 +19,10 @@
+ #include <rex/platform.h>
+ #include <rex/types.h>
+ 
++#if defined(__aarch64__) && !REX_ARCH_AMD64
++#include <arm_neon.h>
++#endif
++
+ namespace rex::audio::conversion {
+ 
+ #if REX_ARCH_AMD64
+@@ -109,6 +113,161 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
+     _mm_storeu_ps(&output[(sample + 2) * 2], _mm_unpackhi_ps(left, right));
+   }
+ }
++
++inline void sequential_6_BE_accumulate_interleaved_2_LE(float* output, const float* input,
++                                                        size_t ch_sample_count,
++                                                        const StereoFold& fold, float gain) {
++  assert_true(ch_sample_count % 4 == 0);
++
++  const __m128i byte_swap_shuffle =
++      _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
++  const __m128 center = _mm_set1_ps(fold.center);
++  const __m128 lfe = _mm_set1_ps(fold.lfe);
++  const __m128 surround = _mm_set1_ps(fold.surround);
++  const __m128 scale = _mm_set1_ps(fold.scale * gain);
++  const __m128 lo = _mm_set1_ps(-1.0f);
++  const __m128 hi = _mm_set1_ps(1.0f);
++
++  for (size_t sample = 0; sample < ch_sample_count; sample += 4) {
++    __m128 fl = _mm_loadu_ps(&input[0 * ch_sample_count + sample]);
++    __m128 fr = _mm_loadu_ps(&input[1 * ch_sample_count + sample]);
++    __m128 fc = _mm_loadu_ps(&input[2 * ch_sample_count + sample]);
++    __m128 lf = _mm_loadu_ps(&input[3 * ch_sample_count + sample]);
++    __m128 bl = _mm_loadu_ps(&input[4 * ch_sample_count + sample]);
++    __m128 br = _mm_loadu_ps(&input[5 * ch_sample_count + sample]);
++    fl = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(fl), byte_swap_shuffle));
++    fr = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(fr), byte_swap_shuffle));
++    fc = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(fc), byte_swap_shuffle));
++    lf = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(lf), byte_swap_shuffle));
++    bl = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(bl), byte_swap_shuffle));
++    br = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(br), byte_swap_shuffle));
++
++    const __m128 mid = _mm_add_ps(_mm_mul_ps(fc, center), _mm_mul_ps(lf, lfe));
++    __m128 left = _mm_mul_ps(_mm_add_ps(_mm_add_ps(fl, mid), _mm_mul_ps(bl, surround)), scale);
++    __m128 right = _mm_mul_ps(_mm_add_ps(_mm_add_ps(fr, mid), _mm_mul_ps(br, surround)), scale);
++    left = _mm_min_ps(_mm_max_ps(left, lo), hi);
++    right = _mm_min_ps(_mm_max_ps(right, lo), hi);
++
++    const __m128 i0 = _mm_unpacklo_ps(left, right);
++    const __m128 i1 = _mm_unpackhi_ps(left, right);
++    _mm_storeu_ps(&output[sample * 2], _mm_add_ps(_mm_loadu_ps(&output[sample * 2]), i0));
++    _mm_storeu_ps(&output[(sample + 2) * 2],
++                  _mm_add_ps(_mm_loadu_ps(&output[(sample + 2) * 2]), i1));
++  }
++}
++#elif defined(__aarch64__)
++inline void sequential_6_BE_to_interleaved_6_LE(float* output, const float* input,
++                                                size_t ch_sample_count, const SurroundMix& mix,
++                                                float gain) {
++  const float w[6] = {
++      gain, gain, mix.center * gain, mix.lfe * gain, mix.surround * gain, mix.surround * gain};
++  for (size_t sample = 0; sample < ch_sample_count; sample++) {
++    for (size_t channel = 0; channel < 6; channel++) {
++      const float v = rex::byte_swap(input[channel * ch_sample_count + sample]) * w[channel];
++      output[sample * 6 + channel] = std::clamp(v, -1.0f, 1.0f);
++    }
++  }
++}
++
++inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* input,
++                                                size_t ch_sample_count, const StereoFold& fold,
++                                                float gain) {
++  const float32x4_t center = vdupq_n_f32(fold.center);
++  const float32x4_t lfe = vdupq_n_f32(fold.lfe);
++  const float32x4_t surround = vdupq_n_f32(fold.surround);
++  const float scale_scalar = fold.scale * gain;
++  const float32x4_t scale = vdupq_n_f32(scale_scalar);
++  const float32x4_t lo = vdupq_n_f32(-1.0f);
++  const float32x4_t hi = vdupq_n_f32(1.0f);
++  const uint8_t* in_bytes = reinterpret_cast<const uint8_t*>(input);
++  size_t sample = 0;
++  for (; sample + 4 <= ch_sample_count; sample += 4) {
++    const float32x4_t fl = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (0 * ch_sample_count + sample) * 4)));
++    const float32x4_t fr = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (1 * ch_sample_count + sample) * 4)));
++    const float32x4_t fc = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (2 * ch_sample_count + sample) * 4)));
++    const float32x4_t lf = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (3 * ch_sample_count + sample) * 4)));
++    const float32x4_t bl = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (4 * ch_sample_count + sample) * 4)));
++    const float32x4_t br = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (5 * ch_sample_count + sample) * 4)));
++
++    const float32x4_t mid = vaddq_f32(vmulq_f32(fc, center), vmulq_f32(lf, lfe));
++    float32x4_t left = vmulq_f32(vaddq_f32(vaddq_f32(fl, mid), vmulq_f32(bl, surround)), scale);
++    float32x4_t right = vmulq_f32(vaddq_f32(vaddq_f32(fr, mid), vmulq_f32(br, surround)), scale);
++    left = vminq_f32(vmaxq_f32(left, lo), hi);
++    right = vminq_f32(vmaxq_f32(right, lo), hi);
++
++    vst1q_f32(&output[sample * 2], vzip1q_f32(left, right));
++    vst1q_f32(&output[(sample + 2) * 2], vzip2q_f32(left, right));
++  }
++  for (; sample < ch_sample_count; sample++) {
++    const float fl = rex::byte_swap(input[0 * ch_sample_count + sample]);
++    const float fr = rex::byte_swap(input[1 * ch_sample_count + sample]);
++    const float fc = rex::byte_swap(input[2 * ch_sample_count + sample]);
++    const float lf = rex::byte_swap(input[3 * ch_sample_count + sample]);
++    const float bl = rex::byte_swap(input[4 * ch_sample_count + sample]);
++    const float br = rex::byte_swap(input[5 * ch_sample_count + sample]);
++    const float mid = fc * fold.center + lf * fold.lfe;
++    output[sample * 2] = std::clamp((fl + mid + bl * fold.surround) * scale_scalar, -1.0f, 1.0f);
++    output[sample * 2 + 1] =
++        std::clamp((fr + mid + br * fold.surround) * scale_scalar, -1.0f, 1.0f);
++  }
++}
++
++inline void sequential_6_BE_accumulate_interleaved_2_LE(float* output, const float* input,
++                                                        size_t ch_sample_count,
++                                                        const StereoFold& fold, float gain) {
++  const float32x4_t center = vdupq_n_f32(fold.center);
++  const float32x4_t lfe = vdupq_n_f32(fold.lfe);
++  const float32x4_t surround = vdupq_n_f32(fold.surround);
++  const float scale_scalar = fold.scale * gain;
++  const float32x4_t scale = vdupq_n_f32(scale_scalar);
++  const float32x4_t lo = vdupq_n_f32(-1.0f);
++  const float32x4_t hi = vdupq_n_f32(1.0f);
++  const uint8_t* in_bytes = reinterpret_cast<const uint8_t*>(input);
++  size_t sample = 0;
++  for (; sample + 4 <= ch_sample_count; sample += 4) {
++    const float32x4_t fl = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (0 * ch_sample_count + sample) * 4)));
++    const float32x4_t fr = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (1 * ch_sample_count + sample) * 4)));
++    const float32x4_t fc = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (2 * ch_sample_count + sample) * 4)));
++    const float32x4_t lf = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (3 * ch_sample_count + sample) * 4)));
++    const float32x4_t bl = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (4 * ch_sample_count + sample) * 4)));
++    const float32x4_t br = vreinterpretq_f32_u8(
++        vrev32q_u8(vld1q_u8(in_bytes + (5 * ch_sample_count + sample) * 4)));
++
++    const float32x4_t mid = vaddq_f32(vmulq_f32(fc, center), vmulq_f32(lf, lfe));
++    float32x4_t left = vmulq_f32(vaddq_f32(vaddq_f32(fl, mid), vmulq_f32(bl, surround)), scale);
++    float32x4_t right = vmulq_f32(vaddq_f32(vaddq_f32(fr, mid), vmulq_f32(br, surround)), scale);
++    left = vminq_f32(vmaxq_f32(left, lo), hi);
++    right = vminq_f32(vmaxq_f32(right, lo), hi);
++
++    const float32x4_t i0 = vzip1q_f32(left, right);
++    const float32x4_t i1 = vzip2q_f32(left, right);
++    vst1q_f32(&output[sample * 2], vaddq_f32(vld1q_f32(&output[sample * 2]), i0));
++    vst1q_f32(&output[(sample + 2) * 2], vaddq_f32(vld1q_f32(&output[(sample + 2) * 2]), i1));
++  }
++  for (; sample < ch_sample_count; sample++) {
++    const float fl = rex::byte_swap(input[0 * ch_sample_count + sample]);
++    const float fr = rex::byte_swap(input[1 * ch_sample_count + sample]);
++    const float fc = rex::byte_swap(input[2 * ch_sample_count + sample]);
++    const float lf = rex::byte_swap(input[3 * ch_sample_count + sample]);
++    const float bl = rex::byte_swap(input[4 * ch_sample_count + sample]);
++    const float br = rex::byte_swap(input[5 * ch_sample_count + sample]);
++    const float mid = fc * fold.center + lf * fold.lfe;
++    output[sample * 2] += std::clamp((fl + mid + bl * fold.surround) * scale_scalar, -1.0f, 1.0f);
++    output[sample * 2 + 1] +=
++        std::clamp((fr + mid + br * fold.surround) * scale_scalar, -1.0f, 1.0f);
++  }
++}
+ #else
+ inline void sequential_6_BE_to_interleaved_6_LE(float* output, const float* input,
+                                                 size_t ch_sample_count, const SurroundMix& mix,
+@@ -142,6 +301,23 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
+     output[sample * 2 + 1] = std::clamp((fr + mid + br * fold.surround) * scale, -1.0f, 1.0f);
+   }
+ }
++
++inline void sequential_6_BE_accumulate_interleaved_2_LE(float* output, const float* input,
++                                                        size_t ch_sample_count,
++                                                        const StereoFold& fold, float gain) {
++  const float scale = fold.scale * gain;
++  for (size_t sample = 0; sample < ch_sample_count; sample++) {
++    const float fl = rex::byte_swap(input[0 * ch_sample_count + sample]);
++    const float fr = rex::byte_swap(input[1 * ch_sample_count + sample]);
++    const float fc = rex::byte_swap(input[2 * ch_sample_count + sample]);
++    const float lf = rex::byte_swap(input[3 * ch_sample_count + sample]);
++    const float bl = rex::byte_swap(input[4 * ch_sample_count + sample]);
++    const float br = rex::byte_swap(input[5 * ch_sample_count + sample]);
++    const float mid = fc * fold.center + lf * fold.lfe;
++    output[sample * 2] += std::clamp((fl + mid + bl * fold.surround) * scale, -1.0f, 1.0f);
++    output[sample * 2 + 1] += std::clamp((fr + mid + br * fold.surround) * scale, -1.0f, 1.0f);
++  }
++}
+ #endif
+ 
+ }  // namespace rex::audio::conversion
 diff --git a/sdk/include/rex/audio/xma/context.h b/sdk/include/rex/audio/xma/context.h
-index 9d00a7f..dd1ab6b 100644
+index 9d00a7f..6dffa63 100644
 --- a/sdk/include/rex/audio/xma/context.h
 +++ b/sdk/include/rex/audio/xma/context.h
 @@ -15,6 +15,7 @@
@@ -10,10 +211,58 @@ index 9d00a7f..dd1ab6b 100644
  
  #include <rex/kernel.h>
  #include <rex/memory.h>
-@@ -298,6 +299,14 @@ class XmaContext {
+@@ -34,6 +35,7 @@
+ struct AVCodec;
+ struct AVCodecParserContext;
+ struct AVCodecContext;
++struct AVBufferRef;
+ struct AVFrame;
+ struct AVPacket;
+ 
+@@ -237,16 +239,20 @@ class XmaContext {
+   void set_is_enabled(bool is_enabled) { is_enabled_.store(is_enabled, std::memory_order_release); }
+ 
+   void SignalWorkDone() {
+-    if (work_completion_event_) {
++    if (work_waiters_.load(std::memory_order_acquire) != 0 && work_completion_event_) {
+       work_completion_event_->Set();
+     }
+   }
+   void WaitForWorkDone() {
+     if (work_completion_event_) {
++      work_waiters_.fetch_add(1, std::memory_order_acq_rel);
+       rex::thread::Wait(work_completion_event_.get(), false);
++      work_waiters_.fetch_sub(1, std::memory_order_release);
+     }
+   }
+ 
++  static void DrainCodecPool();
++
+  private:
+   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
+   static int GetSampleRate(int id);
+@@ -272,6 +278,7 @@ class XmaContext {
+   int PrepareDecoder(int sample_rate, bool is_two_channel);
+   void PreparePacket(uint32_t frame_size, uint32_t frame_padding);
+   bool DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet, AVFrame* av_frame);
++  static int GetAudioBuffer2(AVCodecContext* avctx, AVFrame* frame, int flags);
+ 
+   void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
+                           uint8_t* context_ptr);
+@@ -280,6 +287,7 @@ class XmaContext {
+ 
+   memory::Memory* memory_ = nullptr;
+   std::unique_ptr<rex::thread::Event> work_completion_event_;
++  std::atomic<uint32_t> work_waiters_{0};
+ 
+   uint32_t id_ = 0;
+   uint32_t guest_ptr_ = 0;
+@@ -298,6 +306,17 @@ class XmaContext {
    AVCodec* av_codec_ = nullptr;
    AVCodecContext* av_context_ = nullptr;
    AVFrame* av_frame_ = nullptr;
++  alignas(64) float decode_pcm_[2][kSamplesPerFrame + 16] = {};
++  AVBufferRef* decode_buf_refs_[2] = {nullptr, nullptr};
 +  // PERF pass 47 (audio_xma_fast_reset): the decoder's private state right after avcodec_open2 for the
 +  // current format; a new sound restores it instead of freeing and reopening the codec.
 +  // Stored sparse (the struct is ~440 KB, mostly zero after open): non-zero 64-byte blocks as
@@ -21,10 +270,55 @@ index 9d00a7f..dd1ab6b 100644
 +  std::vector<uint8_t> pristine_priv_;
 +  std::vector<uint32_t> pristine_offsets_;
 +  uint32_t pristine_size_ = 0;
++  int av_fmt_idx_ = -1;
 +  bool decoder_reset_pending_ = false;
  
    // Packet data buffer (two packets worth for split frame handling)
    std::array<uint8_t, kBytesPerPacketData * 2> input_buffer_;
+@@ -314,6 +333,11 @@ class XmaContext {
+   uint8_t loop_frame_output_limit_ = 0;
+   bool loop_start_skip_pending_ = false;
+ 
++  // PERF: O(1) interior-frame packet fast path state (within a single packet only).
++  const uint8_t* fast_pkt_ptr_ = nullptr;
++  uint32_t fast_pkt_header_ = 0;
++  uint32_t fast_pkt_expected_offset_ = 0;
++
+ };
+ 
+ }  // namespace rex::audio
+diff --git a/sdk/include/rex/audio/xma/decoder.h b/sdk/include/rex/audio/xma/decoder.h
+index df00f06..c465030 100644
+--- a/sdk/include/rex/audio/xma/decoder.h
++++ b/sdk/include/rex/audio/xma/decoder.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <condition_variable>
+ #include <mutex>
+ #include <queue>
+ 
+@@ -58,6 +59,8 @@ class XmaDecoder {
+ 
+  private:
+   void WorkerThreadMain();
++  void SignalWorker();
++  void WaitForWork();
+ 
+   static uint32_t MMIOReadRegisterThunk(void* ppc_context, XmaDecoder* as, uint32_t addr) {
+     return as->ReadRegister(addr);
+@@ -74,6 +77,10 @@ class XmaDecoder {
+   std::atomic<bool> worker_running_ = {false};
+   system::object_ref<system::XHostThread> worker_thread_;
+   std::unique_ptr<rex::thread::Event> work_event_ = nullptr;
++  alignas(64) std::atomic<bool> wake_pending_{false};
++  alignas(64) std::atomic<bool> worker_sleeping_{false};
++  std::mutex wake_mutex_;
++  std::condition_variable wake_cv_;
+ 
+   std::atomic<bool> paused_ = false;
+   rex::thread::Fence pause_fence_;   // Signaled when worker paused.
 diff --git a/sdk/include/rex/graphics/edram_census.h b/sdk/include/rex/graphics/edram_census.h
 new file mode 100644
 index 0000000..4427f70
@@ -657,7 +951,7 @@ index 0000000..38dce8b
 +};
 +} // namespace rex::ui
 diff --git a/sdk/include/rex/ui/presenter.h b/sdk/include/rex/ui/presenter.h
-index bc8e10a..2c54c5c 100644
+index bc8e10a..2a83339 100644
 --- a/sdk/include/rex/ui/presenter.h
 +++ b/sdk/include/rex/ui/presenter.h
 @@ -38,6 +38,7 @@
@@ -668,7 +962,66 @@ index bc8e10a..2c54c5c 100644
  #include <rex/ui/surface.h>
  #include <rex/ui/ui_drawer.h>
  
-@@ -999,6 +1000,8 @@ class Presenter {
+@@ -228,6 +229,8 @@ class Presenter {
+    public:
+     enum class Effect {
+       kBilinear,
++      // Qualcomm Snapdragon Game Super Resolution 1 (single-pass 12-tap edge-adaptive spatial upscaler).
++      kSgsr1,
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+       kCas,
+       // AMD FidelityFX Super Resolution upsampling, Contrast Adaptive
+@@ -453,6 +456,7 @@ class Presenter {
+   enum class GuestOutputPaintEffect {
+     kBilinear,
+     kBilinearDither,
++    kSgsr1,
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+     kCasSharpen,
+     kCasSharpenDither,
+@@ -472,6 +476,7 @@ class Presenter {
+       // Dithering is never performed in intermediate passes because it may be
+       // interpreted as features by the subsequent passes.
+       case GuestOutputPaintEffect::kBilinearDither:
++      case GuestOutputPaintEffect::kSgsr1:
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kCasSharpenDither:
+       case GuestOutputPaintEffect::kCasResampleDither:
+@@ -574,6 +579,33 @@ class Presenter {
+     }
+   };
+ 
++  struct Sgsr1Constants {
++    int32_t output_offset[2];
++    float output_size_inv[2];
++    float input_size_inv[2];
++    float input_size[2];
++    float edge_threshold;
++    float edge_sharpness;
++    float pad[2];
++
++    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index) {
++      flow.GetEffectOutputOffset(effect_index, output_offset[0], output_offset[1]);
++      uint32_t input_width = 1, input_height = 1;
++      flow.GetEffectInputSize(effect_index, input_width, input_height);
++      const std::pair<uint32_t, uint32_t>& output_size = flow.effect_output_sizes[effect_index];
++      output_size_inv[0] = 1.0f / float(output_size.first);
++      output_size_inv[1] = 1.0f / float(output_size.second);
++      input_size_inv[0] = 1.0f / float(input_width);
++      input_size_inv[1] = 1.0f / float(input_height);
++      input_size[0] = float(input_width);
++      input_size[1] = float(input_height);
++      edge_threshold = 4.0f / 255.0f;
++      edge_sharpness = 2.0f;
++      pad[0] = 0.0f;
++      pad[1] = 0.0f;
++    }
++  };
++
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+   static constexpr float CalculateCasPostSetupSharpness(float sharpness) {
+     // CasSetup const1.x.
+@@ -999,6 +1031,8 @@ class Presenter {
    // The presenter's own thread. Only the UI thread (and ~Presenter()) touches the unique_ptr and the
    // name; the rest is under paint_thread_mutex_. `paint_thread_active_` is the only thing the game
    // thread checks to know whether there is anyone to notify.
@@ -677,6 +1030,27 @@ index bc8e10a..2c54c5c 100644
    std::unique_ptr<rex::thread::Thread> paint_thread_;
    std::atomic<bool> paint_thread_active_{false};
    std::mutex paint_thread_mutex_;
+diff --git a/sdk/include/rex/ui/vulkan/presenter.h b/sdk/include/rex/ui/vulkan/presenter.h
+index 098683f..3caa413 100644
+--- a/sdk/include/rex/ui/vulkan/presenter.h
++++ b/sdk/include/rex/ui/vulkan/presenter.h
+@@ -231,6 +231,7 @@ class VulkanPresenter final : public Presenter {
+ 
+   enum GuestOutputPaintPipelineLayoutIndex : size_t {
+     kGuestOutputPaintPipelineLayoutIndexBilinear,
++    kGuestOutputPaintPipelineLayoutIndexSgsr1,
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+     kGuestOutputPaintPipelineLayoutIndexCasSharpen,
+     kGuestOutputPaintPipelineLayoutIndexCasResample,
+@@ -247,6 +248,8 @@ class VulkanPresenter final : public Presenter {
+       case GuestOutputPaintEffect::kBilinear:
+       case GuestOutputPaintEffect::kBilinearDither:
+         return kGuestOutputPaintPipelineLayoutIndexBilinear;
++      case GuestOutputPaintEffect::kSgsr1:
++        return kGuestOutputPaintPipelineLayoutIndexSgsr1;
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kCasSharpen:
+       case GuestOutputPaintEffect::kCasSharpenDither:
 diff --git a/sdk/include/rex/ui/vulkan/switch_shader_stats.h b/sdk/include/rex/ui/vulkan/switch_shader_stats.h
 new file mode 100644
 index 0000000..668d531
@@ -706,11 +1080,95 @@ index 0000000..668d531
 +// Published only after successful device creation with pipelineExecutableInfo enabled.
 +inline std::atomic<VkDevice> switch_shader_stats_device{VK_NULL_HANDLE};
 +}
+diff --git a/sdk/src/audio/switch/switch_audio_system.cpp b/sdk/src/audio/switch/switch_audio_system.cpp
+index 1f3b232..94dd781 100644
+--- a/sdk/src/audio/switch/switch_audio_system.cpp
++++ b/sdk/src/audio/switch/switch_audio_system.cpp
+@@ -23,6 +23,10 @@
+ 
+ #include <switch.h>
+ 
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
+ // Passive counters: the audio thread neither writes reports nor pauses the game.
+ extern "C" void RexSwitchPerfAdd(unsigned id, u64 value);
+ extern "C" void RexSwitchPerfMax(unsigned id, u64 value);
+@@ -115,12 +119,8 @@ bool SwitchAudioDriver::MixFrameInto(float* stereo_out, const StereoFold& fold,
+     frame = frames_queued_.front();
+     frames_queued_.pop();
+   }
+-  std::array<float, kChannelSamples * 2> folded;
+-  conversion::sequential_6_BE_to_interleaved_2_LE(folded.data(), frame, kChannelSamples, fold,
+-                                                  gain);
+-  for (size_t i = 0; i < folded.size(); ++i) {
+-    stereo_out[i] += folded[i];
+-  }
++  conversion::sequential_6_BE_accumulate_interleaved_2_LE(stereo_out, frame, kChannelSamples, fold,
++                                                          gain);
+   {
+     std::lock_guard<std::mutex> guard(frames_mutex_);
+     frames_unused_.push(frame);
+@@ -322,6 +322,34 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
+   if (REXCVAR_GET(audio_mute)) {
+     std::memset(samples, 0, kBufferBytes);
+   } else {
++#if defined(__aarch64__)
++    static_assert((kBufferSamples * 2) % 4 == 0);
++    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
++    const uint32x4_t inf_bits = vdupq_n_u32(0x7F800000u);
++    const float32x4_t zero = vdupq_n_f32(0.0f);
++    const float32x4_t neg_one = vdupq_n_f32(-1.0f);
++    const float32x4_t one = vdupq_n_f32(1.0f);
++    const float32x4_t scale_32767 = vdupq_n_f32(32767.0f);
++    float32x4_t pico_v = zero;
++    uint32x4_t sat_v = vdupq_n_u32(0);
++    uint16x4_t nonzero_v = vdup_n_u16(0);
++    for (size_t i = 0; i < output.mix.size(); i += 4) {
++      const float32x4_t raw = vld1q_f32(&output.mix[i]);
++      const uint32x4_t abs_bits = vandq_u32(vreinterpretq_u32_f32(raw), abs_mask);
++      const uint32x4_t is_fin = vcltq_u32(abs_bits, inf_bits);
++      const float32x4_t val = vbslq_f32(is_fin, raw, zero);
++      const float32x4_t mag = vabsq_f32(val);
++      pico_v = vmaxq_f32(pico_v, mag);
++      sat_v = vsubq_u32(sat_v, vcgtq_f32(mag, one));
++      const float32x4_t clamped = vminq_f32(vmaxq_f32(val, neg_one), one);
++      const int16x4_t i16 = vmovn_s32(vcvtnq_s32_f32(vmulq_f32(clamped, scale_32767)));
++      vst1_s16(&samples[i], i16);
++      nonzero_v = vorr_u16(nonzero_v, vreinterpret_u16_s16(i16));
++    }
++    pico = vmaxvq_f32(pico_v);
++    saturated = vaddvq_u32(sat_v);
++    pcm_nonzero = vget_lane_u64(vreinterpret_u64_u16(nonzero_v), 0) != 0;
++#else
+     for (size_t i = 0; i < output.mix.size(); ++i) {
+       const float value = std::isfinite(output.mix[i]) ? output.mix[i] : 0.0f;
+       const float magnitude = std::fabs(value);
+@@ -330,6 +358,7 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
+       samples[i] = static_cast<s16>(std::lrint(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
+       pcm_nonzero |= samples[i] != 0;
+     }
++#endif
+   }
+   RexSwitchPerfAdd(21, saturated);
+   RexSwitchPerfAdd(22, pico >= 0.98f ? 1 : 0);
 diff --git a/sdk/src/audio/xma_context.cpp b/sdk/src/audio/xma_context.cpp
-index 94f1d8d..92296ae 100644
+index 94f1d8d..c8f212e 100644
 --- a/sdk/src/audio/xma_context.cpp
 +++ b/sdk/src/audio/xma_context.cpp
-@@ -53,6 +53,15 @@ extern "C" {
+@@ -44,7 +44,10 @@ extern "C" {
+ #pragma warning(disable : 4101 4244 5033)
+ #endif
+ #include "libavcodec/avcodec.h"
++#include "libavutil/buffer.h"
+ #include "libavutil/error.h"
++int ff_xmaframes_decode_direct(AVCodecContext* avctx, const uint8_t* buf, int buf_size,
++                               float* out_ch0, float* out_ch1, int* got_frame_ptr);
+ #if REX_COMPILER_MSVC
+ #pragma warning(pop)
+ #endif
+@@ -53,6 +56,30 @@ extern "C" {
  // Credits for most of this code goes to:
  // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
  
@@ -723,67 +1181,1030 @@ index 94f1d8d..92296ae 100644
 +REXCVAR_DEFINE_BOOL(audio_xma_fast_reset, false, "Audio",
 +                    "Reset the XMA decoder of a new sound by restoring its post-open state instead of "
 +                    "reopening the codec (same output; less CPU and heap churn)");
++REXCVAR_DEFINE_BOOL(audio_xma_zero_alloc, true, "Audio",
++                    "Reuse pre-allocated per-context FFmpeg audio frame buffers and skip redundant "
++                    "buffer zeroing in XmaContext::Decode (rollback: false)");
++REXCVAR_DEFINE_BOOL(audio_xma_codec_pool, true, "Audio",
++                    "Reuse opened FFmpeg XMA codec contexts across format switches (8-bucket pool); "
++                    "rollback: false");
++REXCVAR_DEFINE_BOOL(audio_xma_fast_packet, true, "Audio",
++                    "Use O(1) interior-frame packet parsing and zero-copy non-split read in "
++                    "XmaContext::Decode (rollback: false)");
++REXCVAR_DEFINE_BOOL(audio_xma_surgical_reset, true, "Audio",
++                    "Use surgical avcodec_flush_buffers (xmaframes_flush) instead of 452KB "
++                    "priv_data memset/memcpy (rollback: false)");
++REXCVAR_DEFINE_BOOL(audio_xma_direct_decode, true, "Audio",
++                    "Call ff_xmaframes_decode_direct directly into decode_pcm_ without per-frame "
++                    "AVPacket/AVFrame heap allocations (rollback: false)");
  REXCVAR_DEFINE_INT32(audio_dump_xma_s, 0, "Audio",
                       "Diagnostic: seconds of each XMA context that are saved to "
                       "xma_<context>_frames/output_<hz>.wav next to the executable; 0 = none");
-@@ -531,8 +540,12 @@ void XmaContext::ResetDecoderState() {
+@@ -281,6 +308,76 @@ namespace rex::audio {
+ 
+ using stream::BitStream;
+ 
++namespace {
++
++struct PooledXmaCodec {
++  AVCodecContext* ctx = nullptr;
++  std::vector<uint8_t> pristine_priv;
++  std::vector<uint32_t> pristine_offsets;
++  uint32_t pristine_size = 0;
++};
++
++struct XmaCodecPoolState {
++  static constexpr size_t kMaxPerBucket = 8;
++  static constexpr size_t kMaxTotal = 24;
++  std::mutex mutex;
++  std::vector<PooledXmaCodec> buckets[8];
++  size_t total = 0;
++};
++
++XmaCodecPoolState& XmaCodecPool() {
++  static XmaCodecPoolState pool;
++  return pool;
++}
++
++void PutPooledXmaCodec(int fmt_idx, AVCodecContext* ctx, std::vector<uint8_t>&& pristine_priv,
++                       std::vector<uint32_t>&& pristine_offsets, uint32_t pristine_size) {
++  if (!ctx) return;
++  if (fmt_idx < 0 || fmt_idx >= 8 || !ctx->priv_data ||
++      (!REXCVAR_GET(audio_xma_surgical_reset) && !pristine_size)) {
++    avcodec_free_context(&ctx);
++    return;
++  }
++  auto& pool = XmaCodecPool();
++  std::lock_guard<std::mutex> lock(pool.mutex);
++  if (pool.buckets[fmt_idx].size() >= XmaCodecPoolState::kMaxPerBucket ||
++      pool.total >= XmaCodecPoolState::kMaxTotal) {
++    avcodec_free_context(&ctx);
++    return;
++  }
++  pool.buckets[fmt_idx].push_back(PooledXmaCodec{
++      ctx, std::move(pristine_priv), std::move(pristine_offsets), pristine_size});
++  ++pool.total;
++}
++
++bool TakePooledXmaCodec(int fmt_idx, PooledXmaCodec* out) {
++  if (fmt_idx < 0 || fmt_idx >= 8 || !out) return false;
++  auto& pool = XmaCodecPool();
++  std::lock_guard<std::mutex> lock(pool.mutex);
++  auto& b = pool.buckets[fmt_idx];
++  if (b.empty()) return false;
++  *out = std::move(b.back());
++  b.pop_back();
++  --pool.total;
++  return out->ctx != nullptr;
++}
++
++}  // namespace
++
++void XmaContext::DrainCodecPool() {
++  auto& pool = XmaCodecPool();
++  std::lock_guard<std::mutex> lock(pool.mutex);
++  for (auto& b : pool.buckets) {
++    for (auto& entry : b) {
++      if (entry.ctx) {
++        avcodec_free_context(&entry.ctx);
++      }
++    }
++    b.clear();
++  }
++  pool.total = 0;
++}
++
+ const uint32_t XmaContext::kBitsPerPacketHeader;
+ const uint32_t XmaContext::kOutputMaxSizeBytes;
+ 
+@@ -294,6 +391,41 @@ XmaContext::~XmaContext() {
+   if (av_frame_) {
+     av_frame_free(&av_frame_);
+   }
++  av_buffer_unref(&decode_buf_refs_[0]);
++  av_buffer_unref(&decode_buf_refs_[1]);
++}
++
++int XmaContext::GetAudioBuffer2(AVCodecContext* avctx, AVFrame* frame, int flags) {
++  if (REXCVAR_GET(audio_xma_zero_alloc) && avctx->opaque &&
++      avctx->codec_type == AVMEDIA_TYPE_AUDIO && frame->format == AV_SAMPLE_FMT_FLTP &&
++      frame->channels >= 1 && frame->channels <= 2 && frame->nb_samples > 0 &&
++      frame->nb_samples <= int(kSamplesPerFrame)) {
++    auto* self = static_cast<XmaContext*>(avctx->opaque);
++    bool ready = true;
++    for (int ch = 0; ch < frame->channels; ++ch) {
++      if (!self->decode_buf_refs_[ch] || !av_buffer_is_writable(self->decode_buf_refs_[ch])) {
++        ready = false;
++        break;
++      }
++    }
++    if (ready) {
++      for (int ch = 0; ch < frame->channels; ++ch) {
++        frame->buf[ch] = av_buffer_ref(self->decode_buf_refs_[ch]);
++        if (!frame->buf[ch]) {
++          for (int k = 0; k < ch; ++k) {
++            av_buffer_unref(&frame->buf[k]);
++            frame->data[k] = nullptr;
++          }
++          return avcodec_default_get_buffer2(avctx, frame, flags);
++        }
++        frame->data[ch] = frame->buf[ch]->data;
++      }
++      frame->extended_data = frame->data;
++      frame->linesize[0] = int(frame->nb_samples * sizeof(float));
++      return 0;
++    }
++  }
++  return avcodec_default_get_buffer2(avctx, frame, flags);
+ }
+ 
+ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
+@@ -301,6 +433,12 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
+   memory_ = memory;
+   guest_ptr_ = guest_ptr;
+ 
++  for (int ch = 0; ch < 2; ++ch) {
++    decode_buf_refs_[ch] = av_buffer_create(
++        reinterpret_cast<uint8_t*>(decode_pcm_[ch]), sizeof(decode_pcm_[ch]),
++        [](void*, uint8_t*) {}, nullptr, 0);
++  }
++
+   // Allocate ffmpeg stuff:
+   av_packet_ = av_packet_alloc();
+   assert_not_null(av_packet_);
+@@ -322,6 +460,10 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
+   // Initialize these to 0. They'll actually be set later.
+   av_context_->channels = 0;
+   av_context_->sample_rate = 0;
++  av_context_->thread_count = 1;
++  av_context_->thread_type = 0;
++  av_context_->opaque = this;
++  av_context_->get_buffer2 = XmaContext::GetAudioBuffer2;
+ 
+   av_frame_ = av_frame_alloc();
+   if (!av_frame_) {
+@@ -346,6 +488,9 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
+  */
+ void XmaContext::NoteProduction(bool produced, uint8_t reason, const XMA_CONTEXT_DATA& data) {
+   static std::atomic<uint32_t> lines{0};
++  if (produced && !in_silence_) {
++    return;
++  }
+   const auto now = std::chrono::steady_clock::now();
+   if (!produced) {
+     if (!in_silence_) {
+@@ -357,9 +502,6 @@ void XmaContext::NoteProduction(bool produced, uint8_t reason, const XMA_CONTEXT
+     silence_reason_ = reason;
+     return;
+   }
+-  if (!in_silence_) {
+-    return;
+-  }
+   in_silence_ = false;
+   const double ms = std::chrono::duration<double, std::milli>(now - silence_from_).count();
+   if (ms >= 50.0 && lines.fetch_add(1, std::memory_order_relaxed) < 200) {
+@@ -518,6 +660,7 @@ void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
+   data->input_buffer_read_offset = kBitsPerPacketHeader;
+   data->output_buffer_read_offset = 0;
+   data->output_buffer_write_offset = 0;
++  fast_pkt_ptr_ = nullptr;
+ 
+   ResetDecoderState();
+ }
+@@ -531,10 +674,19 @@ void XmaContext::ResetDecoderState() {
    // Invalidating the cached format makes PrepareDecoder reopen the codec on the
    // next decode, which does discard the history.
    if (av_context_) {
 -    av_context_->sample_rate = 0;
 -    av_context_->channels = 0;
-+    if (REXCVAR_GET(audio_xma_fast_reset) && pristine_size_ && av_context_->priv_data) {
++    if ((REXCVAR_GET(audio_xma_surgical_reset) ||
++         (REXCVAR_GET(audio_xma_fast_reset) && pristine_size_)) &&
++        av_context_->priv_data) {
 +      decoder_reset_pending_ = true;
 +    } else {
 +      av_context_->sample_rate = 0;
 +      av_context_->channels = 0;
++      av_fmt_idx_ = -1;
 +    }
++  }
++  if (!REXCVAR_GET(audio_xma_zero_alloc)) {
++    raw_frame_.fill(0);
    }
-   raw_frame_.fill(0);
+-  raw_frame_.fill(0);
    in_silence_ = false;  // a new sound does not inherit the previous one's silence
-@@ -868,10 +881,42 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
-     av_context_->channels = channels;
-     av_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
+   current_frame_remaining_subframes_ = 0;
+   loop_frame_output_limit_ = 0;
+@@ -854,23 +1006,96 @@ uint32_t XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DA
+ }
  
-+    decoder_reset_pending_ = false;
-+    pristine_priv_.clear();
-     if (avcodec_open2(av_context_, av_codec_, NULL) < 0) {
-       REXAPU_ERROR("XmaContext: Failed to reopen FFmpeg context");
-       return -1;
-     }
-+    pristine_offsets_.clear();
-+    pristine_size_ = 0;
-+    if (REXCVAR_GET(audio_xma_fast_reset) && av_codec_->priv_data_size > 0 && av_context_->priv_data) {
-+      const auto* priv = static_cast<const uint8_t*>(av_context_->priv_data);
-+      const uint32_t size = uint32_t(av_codec_->priv_data_size);
-+      for (uint32_t at = 0; at < size; at += 64) {
-+        const uint32_t n = std::min<uint32_t>(64, size - at);
-+        bool zero = true;
-+        for (uint32_t i = 0; i < n; ++i) {
-+          if (priv[at + i]) { zero = false; break; }
-+        }
-+        if (zero) continue;
-+        pristine_offsets_.push_back(at);
-+        pristine_priv_.insert(pristine_priv_.end(), priv + at, priv + at + n);
-+      }
-+      pristine_size_ = size;
+ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
+-  sample_rate = GetSampleRate(sample_rate);
++  const int sample_rate_id = std::min(std::max(sample_rate, 0), 3);
++  const int want_fmt = (sample_rate_id << 1) | (is_two_channel ? 1 : 0);
++  sample_rate = GetSampleRate(sample_rate_id);
+ 
+   uint32_t channels = is_two_channel ? 2 : 1;
+-  if (av_context_->sample_rate != sample_rate ||
++  if (!av_context_ || av_context_->sample_rate != sample_rate ||
+       av_context_->channels != static_cast<int>(channels)) {
+     REXAPU_NOISY_DEBUG("XmaContext {}: Codec reinit: rate {} -> {}, channels {} -> {}", id(),
+-                       av_context_->sample_rate, sample_rate, av_context_->channels, channels);
+-    avcodec_free_context(&av_context_);
+-    av_context_ = avcodec_alloc_context3(av_codec_);
+-
+-    av_context_->sample_rate = sample_rate;
+-    av_context_->channels = channels;
+-    av_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
+-
+-    if (avcodec_open2(av_context_, av_codec_, NULL) < 0) {
+-      REXAPU_ERROR("XmaContext: Failed to reopen FFmpeg context");
+-      return -1;
++                       av_context_ ? av_context_->sample_rate : 0, sample_rate,
++                       av_context_ ? av_context_->channels : 0, channels);
++    const bool surgical_reset = REXCVAR_GET(audio_xma_surgical_reset);
++    const bool use_pool =
++        REXCVAR_GET(audio_xma_codec_pool) && (surgical_reset || REXCVAR_GET(audio_xma_fast_reset));
++    if (use_pool && av_context_ && av_fmt_idx_ >= 0 && av_fmt_idx_ < 8 &&
++        av_context_->priv_data && (surgical_reset || pristine_size_ > 0)) {
++      av_context_->opaque = nullptr;
++      PutPooledXmaCodec(av_fmt_idx_, av_context_, std::move(pristine_priv_),
++                        std::move(pristine_offsets_), pristine_size_);
++      av_context_ = nullptr;
++      pristine_size_ = 0;
++      av_fmt_idx_ = -1;
 +    }
-+    return 1;
++    PooledXmaCodec reused{};
++    if (use_pool && TakePooledXmaCodec(want_fmt, &reused)) {
++      if (av_context_) {
++        avcodec_free_context(&av_context_);
++      }
++      av_context_ = reused.ctx;
++      av_context_->opaque = this;
++      av_context_->get_buffer2 = XmaContext::GetAudioBuffer2;
++      pristine_priv_ = std::move(reused.pristine_priv);
++      pristine_offsets_ = std::move(reused.pristine_offsets);
++      pristine_size_ = reused.pristine_size;
++      av_fmt_idx_ = want_fmt;
++      decoder_reset_pending_ = true;
++    } else {
++      if (av_context_) {
++        avcodec_free_context(&av_context_);
++      }
++      av_context_ = avcodec_alloc_context3(av_codec_);
++
++      av_context_->sample_rate = sample_rate;
++      av_context_->channels = channels;
++      av_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
++      av_context_->thread_count = 1;
++      av_context_->thread_type = 0;
++      av_context_->opaque = this;
++      av_context_->get_buffer2 = XmaContext::GetAudioBuffer2;
++
++      decoder_reset_pending_ = false;
++      pristine_priv_.clear();
++      pristine_offsets_.clear();
++      pristine_size_ = 0;
++      av_fmt_idx_ = -1;
++      if (avcodec_open2(av_context_, av_codec_, NULL) < 0) {
++        REXAPU_ERROR("XmaContext: Failed to reopen FFmpeg context");
++        return -1;
++      }
++      av_fmt_idx_ = want_fmt;
++      if (REXCVAR_GET(audio_xma_fast_reset) && !REXCVAR_GET(audio_xma_surgical_reset) &&
++          av_codec_->priv_data_size > 0 && av_context_->priv_data) {
++        const auto* priv = static_cast<const uint8_t*>(av_context_->priv_data);
++        const uint32_t size = uint32_t(av_codec_->priv_data_size);
++        for (uint32_t at = 0; at < size; at += 64) {
++          const uint32_t n = std::min<uint32_t>(64, size - at);
++          bool zero = true;
++          for (uint32_t i = 0; i < n; ++i) {
++            if (priv[at + i]) { zero = false; break; }
++          }
++          if (zero) continue;
++          pristine_offsets_.push_back(at);
++          pristine_priv_.insert(pristine_priv_.end(), priv + at, priv + at + n);
++        }
++        pristine_size_ = size;
++      }
++      return 1;
++    }
 +  }
 +  if (decoder_reset_pending_) {
 +    decoder_reset_pending_ = false;
 +    avcodec_flush_buffers(av_context_);
-+    auto* priv = static_cast<uint8_t*>(av_context_->priv_data);
-+    std::memset(priv, 0, pristine_size_);
-+    size_t from = 0;
-+    for (const uint32_t at : pristine_offsets_) {
-+      const uint32_t n = std::min<uint32_t>(64, pristine_size_ - at);
-+      std::memcpy(priv + at, pristine_priv_.data() + from, n);
-+      from += n;
-+    }
++    if (!REXCVAR_GET(audio_xma_surgical_reset) && pristine_size_ > 0) {
++      auto* priv = static_cast<uint8_t*>(av_context_->priv_data);
++      std::memset(priv, 0, pristine_size_);
++      size_t from = 0;
++      for (const uint32_t at : pristine_offsets_) {
++        const uint32_t n = std::min<uint32_t>(64, pristine_size_ - at);
++        std::memcpy(priv + at, pristine_priv_.data() + from, n);
++        from += n;
++      }
+     }
      return 1;
    }
-   return 0;
+@@ -930,7 +1155,13 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+ 
+   uint8_t* current_input_buffer = GetCurrentInputBuffer(data);
+ 
+-  input_buffer_.fill(0);
++  if (REXCVAR_GET(audio_xma_zero_alloc)) {
++    if (!REXCVAR_GET(audio_xma_fast_packet)) {
++      std::memset(input_buffer_.data() + kBytesPerPacketData, 0, 64);
++    }
++  } else {
++    input_buffer_.fill(0);
++  }
+ 
+   // Loop-end frame: decode it here (output limited to loop_subframe_end),
+   // jump to loop_start afterwards in the next-offset step.
+@@ -976,11 +1207,51 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+ 
+   // Full packet skip (0xFF) -- no new frames begin in this packet.
+   if (skip_count == 0xFF) {
++    fast_pkt_ptr_ = nullptr;
+     AdvanceInputPacket(data, packet_index + 1);
+     return;
+   }
+ 
+-  kPacketInfo packet_info = GetPacketInfo(packet, relative_offset);
++  uint32_t pkt_hdr = 0;
++  std::memcpy(&pkt_hdr, packet, sizeof(pkt_hdr));
++  const bool fast_pkt_enabled = REXCVAR_GET(audio_xma_fast_packet);
++  const bool offset_known_on_boundary =
++      (relative_offset == packet_first_frame_offset) ||
++      (fast_pkt_ptr_ == packet && fast_pkt_header_ == pkt_hdr &&
++       fast_pkt_expected_offset_ == relative_offset);
++  fast_pkt_ptr_ = nullptr;
++
++  kPacketInfo packet_info = {};
++  bool used_fast_pkt_info = false;
++  if (fast_pkt_enabled && offset_known_on_boundary) {
++    const uint32_t bits_rem = kBitsPerPacket - relative_offset;
++    if (bits_rem >= kBitsPerFrameHeader) {
++      BitStream pkt_bs(packet, kBitsPerPacket);
++      pkt_bs.SetOffset(relative_offset);
++      const uint64_t fs = pkt_bs.Peek(kBitsPerFrameHeader);
++      if (fs != 0 && fs != xma::kMaxFrameLength && fs <= bits_rem) {
++        pkt_bs.Advance(fs - 1);
++        if (pkt_bs.Read(1) != 0) {
++          const uint32_t next_off = relative_offset + static_cast<uint32_t>(fs);
++          const uint32_t next_rem = kBitsPerPacket - next_off;
++          bool has_next = (next_rem > 0 && next_rem < kBitsPerFrameHeader);
++          if (!has_next && next_rem >= kBitsPerFrameHeader) {
++            const uint64_t next_fs = pkt_bs.Peek(kBitsPerFrameHeader);
++            has_next = (next_fs != 0 && next_fs != xma::kMaxFrameLength);
++          }
++          if (has_next) {
++            packet_info.current_frame_ = 0;
++            packet_info.frame_count_ = 2;
++            packet_info.current_frame_size_ = static_cast<uint32_t>(fs);
++            used_fast_pkt_info = true;
++          }
++        }
++      }
++    }
++  }
++  if (!used_fast_pkt_info) {
++    packet_info = GetPacketInfo(packet, relative_offset);
++  }
+   const uint32_t packet_to_skip = skip_count + 1;
+   const uint32_t next_packet_index = packet_index + packet_to_skip;
+ 
+@@ -1025,6 +1296,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+     return;
+   }
+ 
++  bool is_split_frame = false;
+   if (packet_info.isLastFrameInPacket()) {
+     if (stream.BitsRemaining() < packet_info.current_frame_size_) {
+       const uint8_t* next_packet =
+@@ -1039,30 +1311,93 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+       }
+       std::memcpy(input_buffer_.data() + kBytesPerPacketData, next_packet + kBytesPerPacketHeader,
+                   kBytesPerPacketData);
++      is_split_frame = true;
+     }
+   }
+ 
+-  std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
+-
+-  stream = BitStream(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
+-  stream.SetOffset(relative_offset - kBitsPerPacketHeader);
+-
+-  xma_frame_.fill(0);
++  const uint32_t rel_data_off = relative_offset - kBitsPerPacketHeader;
++  const uint32_t end_bit = rel_data_off + packet_info.current_frame_size_;
++  const uint32_t end_byte = (end_bit + 7u) >> 3;
++  if (fast_pkt_enabled && !is_split_frame &&
++      end_bit <= (kBitsPerPacket - kBitsPerPacketHeader) &&
++      (end_byte + 8u) <= kBytesPerPacketData) {
++    stream = BitStream(packet + kBytesPerPacketHeader, kBitsPerPacket - kBitsPerPacketHeader);
++    stream.SetOffset(rel_data_off);
++  } else {
++    if (REXCVAR_GET(audio_xma_zero_alloc) && fast_pkt_enabled && !is_split_frame) {
++      std::memset(input_buffer_.data() + kBytesPerPacketData, 0, 64);
++    }
++    std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
++    stream = BitStream(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
++    stream.SetOffset(rel_data_off);
++  }
++
++  if (REXCVAR_GET(audio_xma_zero_alloc)) {
++    const size_t xma_used = std::min<size_t>(
++        xma_frame_.size(),
++        size_t(2) + (size_t(packet_info.current_frame_size_) + 7u) / 8u +
++            AV_INPUT_BUFFER_PADDING_SIZE);
++    if (fast_pkt_enabled) {
++      const uint32_t rel_bits = rel_data_off & 7u;
++      const size_t first_byte = rel_bits ? size_t(1) : size_t(0);
++      const uint32_t first_bits = rel_bits ? (8u - rel_bits) : 0u;
++      const uint32_t rem_bits =
++          packet_info.current_frame_size_ > first_bits
++              ? (packet_info.current_frame_size_ - first_bits)
++              : 0u;
++      const size_t tail_off = size_t(1) + first_byte + size_t(rem_bits >> 3);
++      xma_frame_[1] = 0;
++      if (tail_off < xma_used) {
++        std::memset(xma_frame_.data() + tail_off, 0, xma_used - tail_off);
++      }
++    } else {
++      std::memset(xma_frame_.data() + 1, 0, xma_used - 1);
++    }
++  } else {
++    xma_frame_.fill(0);
++  }
+ 
+   const uint32_t padding_start =
+       static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size_));
+ 
+-  raw_frame_.fill(0);
++  if (!REXCVAR_GET(audio_xma_zero_alloc)) {
++    raw_frame_.fill(0);
++  }
+ 
+   if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
+     data->error_status = 4;
+     return;
+   }
+   PreparePacket(packet_info.current_frame_size_, padding_start);
+-  const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
++  bool decoded = false;
++  if (REXCVAR_GET(audio_xma_direct_decode)) {
++    int got_frame = 0;
++    const int ret = ff_xmaframes_decode_direct(
++        av_context_, av_packet_->data, av_packet_->size,
++        decode_pcm_[0], decode_pcm_[1], &got_frame);
++    if (ret < 0) {
++      char errbuf[AV_ERROR_MAX_STRING_SIZE];
++      av_strerror(ret, errbuf, sizeof(errbuf));
++      REXAPU_ERROR("XmaContext {}: Error during direct decoding: {} ({})", id(), errbuf, ret);
++    } else {
++      decoded = (got_frame != 0);
++    }
++    if (decoded) {
++      const uint8_t* planes[2] = {
++          reinterpret_cast<const uint8_t*>(decode_pcm_[0]),
++          reinterpret_cast<const uint8_t*>(decode_pcm_[1]),
++      };
++      ConvertFrame(planes, bool(data->is_stereo), raw_frame_.data());
++    }
++  } else {
++    decoded = DecodePacket(av_context_, av_packet_, av_frame_);
++    if (decoded) {
++      ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
++                   raw_frame_.data());
++      av_frame_unref(av_frame_);
++    }
++  }
+   if (decoded) {
+-    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+-                 raw_frame_.data());
+     // Diagnostic (audio_dump_xma_s): the whole frame as it comes out of FFmpeg.
+     DumpXma(id(), 0, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1, raw_frame_.data(),
+               size_t(kBytesPerFrameChannel) << data->is_stereo);
+@@ -1092,6 +1427,11 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+   if (!packet_info.isLastFrameInPacket()) {
+     const uint32_t next_frame_offset =
+         (data->input_buffer_read_offset + bits_to_copy) % kBitsPerPacket;
++    if (fast_pkt_enabled && next_frame_offset > relative_offset) {
++      fast_pkt_ptr_ = packet;
++      fast_pkt_header_ = pkt_hdr;
++      fast_pkt_expected_offset_ = next_frame_offset;
++    }
+     data->input_buffer_read_offset = (packet_index * kBitsPerPacket) + next_frame_offset;
+     return;
+   }
+@@ -1159,7 +1499,7 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
+ #elif defined(__aarch64__)
+   // NEON, bit-identical to the scalar loop below: clamp_float (isgreater/isless selects, so NaN becomes the
+   // lower bound), multiply by 32767, truncate toward zero, big-endian int16, channels interleaved.
+-  static_assert(kSamplesPerFrame % 4 == 0);
++  static_assert(kSamplesPerFrame % 8 == 0);
+   const float32x4_t lo = vdupq_n_f32(-1.0f);
+   const float32x4_t hi = vdupq_n_f32(1.0f);
+   const float32x4_t scale_v = vdupq_n_f32(scale);
+@@ -1172,15 +1512,22 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
+   const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
+   if (is_two_channel) {
+     const auto in_channel_1 = reinterpret_cast<const float*>(samples[1]);
+-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
+-      const int16x4x2_t z = vzip_s16(convert4(&in_channel_0[i]), convert4(&in_channel_1[i]));
+-      const int16x8_t both = vcombine_s16(z.val[0], z.val[1]);
+-      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2]), vrev16q_u8(vreinterpretq_u8_s16(both)));
++    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
++      const int16x8_t ch0 =
++          vcombine_s16(convert4(&in_channel_0[i]), convert4(&in_channel_0[i + 4]));
++      const int16x8_t ch1 =
++          vcombine_s16(convert4(&in_channel_1[i]), convert4(&in_channel_1[i + 4]));
++      const int16x8_t p0 = vzip1q_s16(ch0, ch1);
++      const int16x8_t p1 = vzip2q_s16(ch0, ch1);
++      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2]), vrev16q_u8(vreinterpretq_u8_s16(p0)));
++      vst1q_u8(reinterpret_cast<uint8_t*>(&out[(i + 4) * 2]),
++               vrev16q_u8(vreinterpretq_u8_s16(p1)));
+     }
+   } else {
+-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
+-      vst1_u8(reinterpret_cast<uint8_t*>(&out[i]),
+-              vrev16_u8(vreinterpret_u8_s16(convert4(&in_channel_0[i]))));
++    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
++      const int16x8_t both =
++          vcombine_s16(convert4(&in_channel_0[i]), convert4(&in_channel_0[i + 4]));
++      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i]), vrev16q_u8(vreinterpretq_u8_s16(both)));
+     }
+   }
+ #else
+diff --git a/sdk/src/audio/xma_decoder.cpp b/sdk/src/audio/xma_decoder.cpp
+index 98a38ca..927a36c 100644
+--- a/sdk/src/audio/xma_decoder.cpp
++++ b/sdk/src/audio/xma_decoder.cpp
+@@ -55,6 +55,13 @@ REXCVAR_DEFINE_INT32(audio_xma_in_worker, REX_XMA_IN_WORKER_BY_DEFAULT, "Audio",
+                      "as before; 1 = the XMA Decoder thread, which on the Switch runs at 0x2B and is not preempted by "
+                      "the GPU ring; 2 = the worker, and the thread that requests the kick only finishes the "
+                      "contexts the worker has not picked up (for the PC, where those priorities do not exist)");
++REXCVAR_DEFINE_BOOL(audio_xma_no_full_sweep, true, "Audio",
++                    "Use 40-byte atomic enabled bitmap in XMA worker instead of sweeping all 320 contexts (~3.36 MiB) after every kick");
++REXCVAR_DEFINE_BOOL(audio_xma_timing, false, "Audio",
++                    "Collect per-kick/decode steady_clock timing stats in XMA decoder (diagnostic)");
++REXCVAR_DEFINE_BOOL(audio_xma_fast_wake, true, "Audio",
++                    "Use lock-free wake check + single-waiter condvar for XMA worker instead of "
++                    "PosixEvent notify_all (rollback: false)");
+ 
+ // As with normal Microsoft, there are like twelve different ways to access
+ // the audio APIs. Early games use XMA*() methods almost exclusively to touch
+@@ -157,8 +164,13 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
+   context_bitmap_.Resize(kContextCount);
+ 
+   worker_running_ = true;
++  wake_pending_.store(false, std::memory_order_relaxed);
++  worker_sleeping_.store(false, std::memory_order_relaxed);
+   work_event_ = rex::thread::Event::CreateAutoResetEvent(false);
+   assert_not_null(work_event_);
++  // Defined below in anonymous namespace? Forward zeroed before starting worker thread.
++  extern void ResetDecoderBitmapsForSetup();
++  ResetDecoderBitmapsForSetup();
+   worker_thread_ = system::object_ref<system::XHostThread>(
+       new system::XHostThread(kernel_state, 128 * 1024, 0, [this]() {
+         WorkerThreadMain();
+@@ -220,8 +232,26 @@ MeasurementXma g_measurement_xma;
+  */
+ constexpr uint32_t kPendingWords = 10;  // 320 contexts / 32
+ std::atomic<uint32_t> g_pending[kPendingWords];
++std::atomic<uint32_t> g_enabled[kPendingWords];
+ std::atomic<int64_t> g_pending_from_ns{0};
+ 
++void MarkEnabled(uint32_t context_id) {
++  g_enabled[context_id / 32].fetch_or(1u << (context_id % 32), std::memory_order_release);
++}
++
++void ClearEnabled(uint32_t context_id) {
++  g_enabled[context_id / 32].fetch_and(~(1u << (context_id % 32)), std::memory_order_release);
++}
++
++bool TakeEnabled(uint32_t context_id) {
++  const uint32_t bit = 1u << (context_id % 32);
++  return (g_enabled[context_id / 32].fetch_and(~bit, std::memory_order_acquire) & bit) != 0;
++}
++
++bool CollectXmaTiming() {
++  return REXCVAR_GET(audio_xma_timing);
++}
++
+ int64_t NowNs() {
+   using namespace std::chrono;
+   return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+@@ -293,8 +323,154 @@ void ReportXma() {
+ 
+ }  // namespace
+ 
++void ResetDecoderBitmapsForSetup() {
++  for (uint32_t i = 0; i < kPendingWords; ++i) {
++    g_pending[i].store(0, std::memory_order_relaxed);
++    g_enabled[i].store(0, std::memory_order_relaxed);
++  }
++}
++
++void XmaDecoder::SignalWorker() {
++  if (!REXCVAR_GET(audio_xma_fast_wake)) {
++    if (work_event_) {
++      work_event_->Set();
++    }
++    return;
++  }
++  wake_pending_.store(true, std::memory_order_release);
++  std::atomic_thread_fence(std::memory_order_seq_cst);
++  if (worker_sleeping_.load(std::memory_order_relaxed)) {
++    bool notify = false;
++    {
++      std::lock_guard<std::mutex> lock(wake_mutex_);
++      notify = worker_sleeping_.exchange(false, std::memory_order_relaxed);
++    }
++    if (notify) {
++      wake_cv_.notify_one();
++    }
++  }
++}
++
++void XmaDecoder::WaitForWork() {
++  if (!REXCVAR_GET(audio_xma_fast_wake)) {
++    rex::thread::Wait(work_event_.get(), false);
++    return;
++  }
++  if (wake_pending_.exchange(false, std::memory_order_acq_rel)) {
++    return;
++  }
++  std::unique_lock<std::mutex> lock(wake_mutex_);
++  worker_sleeping_.store(true, std::memory_order_seq_cst);
++  auto ready = [&]() {
++    if (wake_pending_.load(std::memory_order_seq_cst) || !worker_running_ || paused_) {
++      return true;
++    }
++    for (uint32_t w = 0; w < kPendingWords; ++w) {
++      if (g_pending[w].load(std::memory_order_seq_cst) != 0) {
++        return true;
++      }
++    }
++    return false;
++  };
++  if (!ready()) {
++    wake_cv_.wait(lock, ready);
++  }
++  worker_sleeping_.store(false, std::memory_order_relaxed);
++  wake_pending_.store(false, std::memory_order_relaxed);
++}
++
+ void XmaDecoder::WorkerThreadMain() {
++  const bool no_full_sweep = REXCVAR_GET(audio_xma_no_full_sweep);
+   while (worker_running_) {
++    const bool collect_timing = CollectXmaTiming();
++    if (no_full_sweep) {
++      bool any_pending_this_wake = false;
++      bool drained_round = false;
++      do {
++        drained_round = false;
++        bool round_pending = false;
++        for (uint32_t word = 0; word < kPendingWords && worker_running_; ++word) {
++          uint32_t bits = g_pending[word].load(std::memory_order_acquire);
++          uint32_t index = 0;
++          while (rex::bit_scan_forward(bits, &index)) {
++            const uint32_t n = word * 32 + index;
++            bits &= ~(1u << index);
++            if (!TakePending(n)) {
++              continue;  // the kick thread took it (mode 2)
++            }
++            round_pending = true;
++            any_pending_this_wake = true;
++            // Clear before Work() so a concurrent kick arriving while Work() holds lock_ is not lost.
++            ClearEnabled(n);
++            const auto before = collect_timing ? std::chrono::steady_clock::now()
++                                               : std::chrono::steady_clock::time_point{};
++            XmaContext& context = contexts_[n];
++            const bool worked = context.Work();
++            const uint64_t ns = collect_timing ? FromNs(before) : 0;
++            if (worked) {
++              context.SignalWorkDone();
++              PROFILE_XMA_FRAME_DECODED();
++              if (collect_timing) {
++                g_measurement_xma.contexts_worker.fetch_add(1, std::memory_order_relaxed);
++                g_measurement_xma.work_ns.fetch_add(ns, std::memory_order_relaxed);
++                MaxXma(g_measurement_xma.work_max_ns, ns);
++              }
++            }
++            drained_round = drained_round || worked;
++          }
++        }
++        if (round_pending && collect_timing) {
++          const int64_t from = g_pending_from_ns.load(std::memory_order_acquire);
++          if (from) {
++            const uint64_t latency = uint64_t(NowNs() - from);
++            g_measurement_xma.latency_ns.fetch_add(latency, std::memory_order_relaxed);
++            g_measurement_xma.latency_n.fetch_add(1, std::memory_order_relaxed);
++            MaxXma(g_measurement_xma.latency_max_ns, latency);
++          }
++        }
++      } while (drained_round && worker_running_ && !paused_);
++
++      // Safety fallback: walk ONLY the 40-byte g_enabled bitmap (zero 320-context sweep).
++      if (!any_pending_this_wake) {
++        for (uint32_t word = 0; word < kPendingWords && worker_running_; ++word) {
++          uint32_t bits = g_enabled[word].load(std::memory_order_acquire);
++          uint32_t index = 0;
++          while (rex::bit_scan_forward(bits, &index)) {
++            const uint32_t n = word * 32 + index;
++            bits &= ~(1u << index);
++            if (!TakeEnabled(n)) {
++              continue;
++            }
++            XmaContext& context = contexts_[n];
++            if (context.Work()) {
++              context.SignalWorkDone();
++              PROFILE_XMA_FRAME_DECODED();
++            }
++          }
++        }
++      }
++
++      if (paused_) {
++        pause_fence_.Signal();
++        resume_fence_.Wait();
++        continue;
++      }
++
++      bool more_pending = false;
++      for (uint32_t word = 0; word < kPendingWords; ++word) {
++        if (g_pending[word].load(std::memory_order_acquire) != 0) {
++          more_pending = true;
++          break;
++        }
++      }
++      if (more_pending) {
++        continue;
++      }
++      WaitForWork();
++      continue;
++    }
++
++    // Legacy path (audio_xma_no_full_sweep = false).
+     // Okay, let's loop through XMA contexts to find ones we need to decode!
+     bool did_work = false;
+     // First the ones a kick has just enabled: they are reached without walking all 320 or touching their
+@@ -310,21 +486,24 @@ void XmaDecoder::WorkerThreadMain() {
+           continue;  // the kick thread took it (mode 2)
+         }
+         pending_was = true;
+-        const auto before = std::chrono::steady_clock::now();
++        const auto before = collect_timing ? std::chrono::steady_clock::now()
++                                           : std::chrono::steady_clock::time_point{};
+         XmaContext& context = contexts_[n];
+         const bool worked = context.Work();
+-        const uint64_t ns = FromNs(before);
++        const uint64_t ns = collect_timing ? FromNs(before) : 0;
+         if (worked) {
+           context.SignalWorkDone();
+           PROFILE_XMA_FRAME_DECODED();
+-          g_measurement_xma.contexts_worker.fetch_add(1, std::memory_order_relaxed);
+-          g_measurement_xma.work_ns.fetch_add(ns, std::memory_order_relaxed);
+-          MaxXma(g_measurement_xma.work_max_ns, ns);
++          if (collect_timing) {
++            g_measurement_xma.contexts_worker.fetch_add(1, std::memory_order_relaxed);
++            g_measurement_xma.work_ns.fetch_add(ns, std::memory_order_relaxed);
++            MaxXma(g_measurement_xma.work_max_ns, ns);
++          }
+         }
+         did_work = did_work || worked;
+       }
+     }
+-    if (pending_was) {
++    if (pending_was && collect_timing) {
+       // From the kick to the data being written: the latency the game could notice.
+       const int64_t from = g_pending_from_ns.load(std::memory_order_acquire);
+       if (from) {
+@@ -358,7 +537,7 @@ void XmaDecoder::WorkerThreadMain() {
+       continue;
+     }
+     // No work done this iteration, block until signaled.
+-    rex::thread::Wait(work_event_.get(), false);
++    WaitForWork();
+   }
+ }
+ 
+@@ -369,9 +548,7 @@ void XmaDecoder::Shutdown() {
+ 
+   worker_running_ = false;
+ 
+-  if (work_event_) {
+-    work_event_->Set();
+-  }
++  SignalWorker();
+ 
+   if (paused_) {
+     Resume();
+@@ -390,6 +567,7 @@ void XmaDecoder::Shutdown() {
+ 
+   context_data_first_ptr_ = 0;
+   context_data_last_ptr_ = 0;
++  XmaContext::DrainCodecPool();
+ }
+ 
+ int XmaDecoder::GetContextId(uint32_t guest_ptr) {
+@@ -421,6 +599,7 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
+   XmaContext& context = contexts_[context_id];
+   assert_true(context.is_allocated());
+   context.Release();
++  ClearEnabled(uint32_t(context_id));
+   context_bitmap_.Release(context_id);
+ }
+ 
+@@ -484,12 +663,13 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+     // The context ID is a bit in the range of the entire context array.
+     uint32_t base_context_id = (r - XmaRegister::Context0Kick) * 32;
+     uint32_t kicked_value = value;
+-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
+-      if (value & 1) {
+-        uint32_t context_id = base_context_id + i;
+-        auto& context = contexts_[context_id];
+-        context.Enable();
+-      }
++    uint32_t enable_bits = value;
++    uint32_t enable_idx = 0;
++    while (rex::bit_scan_forward(enable_bits, &enable_idx)) {
++      enable_bits &= ~(1u << enable_idx);
++      const uint32_t context_id = base_context_id + enable_idx;
++      contexts_[context_id].Enable();
++      MarkEnabled(context_id);
+     }
+     /*
+      * Who decodes (measured on the console).
+@@ -504,92 +684,104 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+      * notifications but polls the context sleeping 50 us per iteration, finds the data already written.
+      */
+     const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
+-    const auto kick_before = std::chrono::steady_clock::now();
++    const bool collect_timing = CollectXmaTiming();
++    const auto kick_before = collect_timing ? std::chrono::steady_clock::now()
++                                            : std::chrono::steady_clock::time_point{};
+     uint64_t kick_contexts = 0;
+     if (worker_mode != 0) {
+       uint32_t marked = kicked_value;
+-      for (int i = 0; marked && i < 32; ++i, marked >>= 1) {
+-        if (marked & 1) {
+-          MarkPending(base_context_id + i);
+-        }
++      uint32_t mark_idx = 0;
++      while (rex::bit_scan_forward(marked, &mark_idx)) {
++        marked &= ~(1u << mark_idx);
++        MarkPending(base_context_id + mark_idx);
+       }
+-      g_pending_from_ns.store(NowNs(), std::memory_order_release);
+-      work_event_->Set();
++      g_pending_from_ns.store(collect_timing ? NowNs() : 0, std::memory_order_release);
++      SignalWorker();
+     }
+-    for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
+-      if (kicked_value & 1) {
+-        uint32_t context_id = base_context_id + i;
+-        auto& context = contexts_[context_id];
+-        // Mode 1: the worker does everything. Mode 2: only what the worker has not already taken is
+-        // finished here, without waiting for it (useful on the PC, where it has priority over nobody).
+-        if (worker_mode == 1) {
+-          continue;
+-        }
+-        if (worker_mode == 2 && !TakePending(context_id)) {
+-          continue;  // the worker has taken it
+-        }
++    if (worker_mode == 1) {
++      kicked_value = 0;
++    }
++    uint32_t rem = kicked_value;
++    uint32_t rem_idx = 0;
++    while (rex::bit_scan_forward(rem, &rem_idx)) {
++      rem &= ~(1u << rem_idx);
++      const uint32_t context_id = base_context_id + rem_idx;
++      auto& context = contexts_[context_id];
++      // Mode 2: only what the worker has not already taken is finished here, without waiting for it.
++      if (worker_mode == 2 && !TakePending(context_id)) {
++        continue;  // the worker has taken it
++      }
++      if (collect_timing) {
+         ++kick_contexts;
+         if (worker_mode != 0) {
+           g_measurement_xma.contexts_backup.fetch_add(1, std::memory_order_relaxed);
+         }
+-        if (context.Work()) {
+-          context.SignalWorkDone();
+-        }
++      }
++      ClearEnabled(context_id);
++      if (context.Work()) {
++        context.SignalWorkDone();
+       }
+     }
+     // Measurement only: how much decoding right here costs the thread requesting the kick.
+-    const uint64_t kick_ns = FromNs(kick_before);
+-    g_measurement_xma.kicks.fetch_add(1, std::memory_order_relaxed);
+-    g_measurement_xma.kick_contexts.fetch_add(kick_contexts, std::memory_order_relaxed);
+-    g_measurement_xma.kick_ns.fetch_add(kick_ns, std::memory_order_relaxed);
+-    MaxXma(g_measurement_xma.kick_max_ns, kick_ns);
++    if (collect_timing) {
++      const uint64_t kick_ns = FromNs(kick_before);
++      g_measurement_xma.kicks.fetch_add(1, std::memory_order_relaxed);
++      g_measurement_xma.kick_contexts.fetch_add(kick_contexts, std::memory_order_relaxed);
++      g_measurement_xma.kick_ns.fetch_add(kick_ns, std::memory_order_relaxed);
++      MaxXma(g_measurement_xma.kick_max_ns, kick_ns);
++    }
+     if (worker_mode == 0) {
+       // With the worker already notified above, repeating the notification leaves the (auto-reset) event
+       // signaled after its iteration and costs a full sweep of the 320 contexts per kick, 1,555 times per
+       // second.
+-      work_event_->Set();
++      SignalWorker();
+     }
+-    ReportXma();
++    if (collect_timing) ReportXma();
+   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
+     // Context lock command.
+     // This requests a lock by flagging the context.
+     // XMADisableContext
+     uint32_t base_context_id = (r - XmaRegister::Context0Lock) * 32;
+-    const auto lock_before = std::chrono::steady_clock::now();
++    const bool collect_timing = CollectXmaTiming();
++    const auto lock_before = collect_timing ? std::chrono::steady_clock::now()
++                                            : std::chrono::steady_clock::time_point{};
+     uint64_t lock_contexts = 0;
+-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
+-      if (value & 1) {
+-        uint32_t context_id = base_context_id + i;
+-        auto& context = contexts_[context_id];
+-        ++lock_contexts;
+-        context.Disable();
+-        // [XMA fix] Added Block(false) after Disable(). Without this, the game
+-        // could call XMADisableContext and start modifying the context struct
+-        // while a decode was still in progress on the worker thread. Block()
+-        // waits for the context mutex to be free (poll=false means wait, not spin).
+-        context.Block(false);
+-      }
++    uint32_t lock_bits = value;
++    uint32_t lock_idx = 0;
++    while (rex::bit_scan_forward(lock_bits, &lock_idx)) {
++      lock_bits &= ~(1u << lock_idx);
++      const uint32_t context_id = base_context_id + lock_idx;
++      auto& context = contexts_[context_id];
++      ++lock_contexts;
++      context.Disable();
++      ClearEnabled(context_id);
++      // Disable() already acquires and releases context.lock_ while clearing is_enabled_,
++      // so any in-flight Work() has completed without a redundant second Block(false) lock.
+     }
+     // Measurement only: how long the thread requesting the lock waits for the worker to release the
+     // context.
+-    const uint64_t lock_ns = FromNs(lock_before);
+-    g_measurement_xma.locks.fetch_add(1, std::memory_order_relaxed);
+-    g_measurement_xma.lock_contexts.fetch_add(lock_contexts, std::memory_order_relaxed);
+-    g_measurement_xma.lock_ns.fetch_add(lock_ns, std::memory_order_relaxed);
+-    MaxXma(g_measurement_xma.lock_max_ns, lock_ns);
+-    ReportXma();
++    if (collect_timing) {
++      const uint64_t lock_ns = FromNs(lock_before);
++      g_measurement_xma.locks.fetch_add(1, std::memory_order_relaxed);
++      g_measurement_xma.lock_contexts.fetch_add(lock_contexts, std::memory_order_relaxed);
++      g_measurement_xma.lock_ns.fetch_add(lock_ns, std::memory_order_relaxed);
++      MaxXma(g_measurement_xma.lock_max_ns, lock_ns);
++      ReportXma();
++    }
+     // Signal the decoder thread to start processing.
+     // work_event_->Set();
+   } else if (r >= XmaRegister::Context0Clear && r <= XmaRegister::Context9Clear) {
+     // Context clear command.
+     // This will reset the given hardware contexts.
+     uint32_t base_context_id = (r - XmaRegister::Context0Clear) * 32;
+-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
+-      if (value & 1) {
+-        uint32_t context_id = base_context_id + i;
+-        XmaContext& context = contexts_[context_id];
+-        context.Clear();
+-      }
++    uint32_t clear_bits = value;
++    uint32_t clear_idx = 0;
++    while (rex::bit_scan_forward(clear_bits, &clear_idx)) {
++      clear_bits &= ~(1u << clear_idx);
++      const uint32_t context_id = base_context_id + clear_idx;
++      XmaContext& context = contexts_[context_id];
++      context.Clear();
++      ClearEnabled(context_id);
+     }
+   } else {
+     // 0601h (1804h) is written to with 0x02000000 and 0x03000000 around a lock
+@@ -616,9 +808,7 @@ void XmaDecoder::Pause() {
+   }
+   paused_ = true;
+ 
+-  if (work_event_) {
+-    work_event_->Set();
+-  }
++  SignalWorker();
+   pause_fence_.Wait();
+ }
+ 
 diff --git a/sdk/src/core/guest_memory_switch.cpp b/sdk/src/core/guest_memory_switch.cpp
 index eb24fd7..ef02f70 100644
 --- a/sdk/src/core/guest_memory_switch.cpp
@@ -75352,7 +76773,7 @@ index c2903c0..c4f4477 100644
          rex::thread::MaybeYield();
        }
 diff --git a/sdk/src/ui/presenter.cpp b/sdk/src/ui/presenter.cpp
-index 33e668a..bbc064d 100644
+index 33e668a..1f6f156 100644
 --- a/sdk/src/ui/presenter.cpp
 +++ b/sdk/src/ui/presenter.cpp
 @@ -9,6 +9,7 @@
@@ -75372,7 +76793,17 @@ index 33e668a..bbc064d 100644
  #endif
  
  REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
-@@ -676,6 +679,14 @@ bool Presenter::RefreshGuestOutput(
+@@ -213,6 +216,9 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
+   std::string lowered = effect_name;
+   std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                  [](unsigned char c) { return char(std::tolower(c)); });
++  if (lowered == "sgsr1" || lowered == "sgsr") {
++    return GuestOutputPaintConfig::Effect::kSgsr1;
++  }
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+   if (lowered == "cas") {
+     return GuestOutputPaintConfig::Effect::kCas;
+@@ -676,6 +682,14 @@ bool Presenter::RefreshGuestOutput(
      uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
      uint32_t display_aspect_ratio_y,
      std::function<bool(GuestOutputRefreshContext& context)> refresher) {
@@ -75387,7 +76818,7 @@ index 33e668a..bbc064d 100644
    GuestOutputProperties& writable_properties =
        guest_output_properties_[guest_output_mailbox_writable_];
    writable_properties.frontbuffer_width = frontbuffer_width;
-@@ -753,6 +764,18 @@ bool Presenter::RefreshGuestOutput(
+@@ -753,6 +767,18 @@ bool Presenter::RefreshGuestOutput(
     * the same milliseconds again and achieve nothing.
     */
    if (paint_thread_active_.load(std::memory_order_acquire) &&
@@ -75406,7 +76837,19 @@ index 33e668a..bbc064d 100644
        paint_mode_fast_.load(std::memory_order_acquire) ==
            PaintMode::kGuestOutputThreadImmediately) {
      RequestPaintFromPaintThread();
-@@ -1679,9 +1702,14 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+@@ -1171,6 +1197,11 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+   uint32_t output_width_clamped = std::min(output_width, max_rt_width);
+   uint32_t output_height_clamped = std::min(output_height, max_rt_height);
+ 
++  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kSgsr1) {
++    assert_true(flow.effect_count < flow.effects.size());
++    flow.effect_output_sizes[flow.effect_count] = std::make_pair(output_width, output_height);
++    flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kSgsr1;
++  }
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+   if (config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
+       config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
+@@ -1679,9 +1710,14 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
  // The presenter's own thread. See the long comment in presenter.h.
  
  void Presenter::StartPaintThreadFromUIThread() {
@@ -75424,7 +76867,7 @@ index 33e668a..bbc064d 100644
    {
      std::lock_guard<std::mutex> lock(paint_thread_mutex_);
      paint_thread_pending_ = false;
-@@ -1696,6 +1724,7 @@ void Presenter::StartPaintThreadFromUIThread() {
+@@ -1696,6 +1732,7 @@ void Presenter::StartPaintThreadFromUIThread() {
    }
    paint_thread_->set_name("Presenter Paint");
    paint_thread_active_.store(true, std::memory_order_release);
@@ -75432,7 +76875,7 @@ index 33e668a..bbc064d 100644
    REXLOG_INFO(
        "Presenter: own presentation thread running (Horizon priority {:#x}). The thread that "
        "produces the image no longer blocks while presenting",
-@@ -1708,6 +1737,7 @@ void Presenter::ShutdownPaintThread() {
+@@ -1708,6 +1745,7 @@ void Presenter::ShutdownPaintThread() {
    }
    // First stop receiving new signals, then wake it up so it sees the exit flag.
    paint_thread_active_.store(false, std::memory_order_release);
@@ -75440,7 +76883,7 @@ index 33e668a..bbc064d 100644
    {
      std::lock_guard<std::mutex> lock(paint_thread_mutex_);
      paint_thread_shutdown_ = true;
-@@ -1740,6 +1770,7 @@ void Presenter::ShutdownPaintThread() {
+@@ -1740,6 +1778,7 @@ void Presenter::ShutdownPaintThread() {
   * When it expires, the frame is discarded as before and counted.
   */
  void Presenter::RequestPaintFromPaintThread() {
@@ -75448,7 +76891,7 @@ index 33e668a..bbc064d 100644
    uint64_t warnings, painted, discarded, waits, wait_ns;
    bool give_up = false;
    {
-@@ -1902,6 +1933,15 @@ void Presenter::PaintThreadMain() {
+@@ -1902,6 +1941,15 @@ void Presenter::PaintThreadMain() {
                  priority);
    }
  #endif
@@ -75522,6 +76965,322 @@ index 51e5e82..e8e01d1 100644
  
  /*
   * The exception handler stack is no longer declared here.
+diff --git a/sdk/src/ui/shaders/vulkan_spirv/guest_output_sgsr1_ps.h b/sdk/src/ui/shaders/vulkan_spirv/guest_output_sgsr1_ps.h
+new file mode 100644
+index 0000000..abd6621
+--- /dev/null
++++ b/sdk/src/ui/shaders/vulkan_spirv/guest_output_sgsr1_ps.h
+@@ -0,0 +1,310 @@
++// Generated for Qualcomm SGSR 1 single-pass spatial upscaler (SPIR-V 1.0).
++#pragma once
++#include <cstdint>
++
++static const uint32_t guest_output_sgsr1_ps[] = {
++    0x07230203, 0x00010000, 0x0008000a, 0x00000306, 0x00000000, 0x00020011,
++    0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
++    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000004,
++    0x00000004, 0x6e69616d, 0x00000000, 0x00000025, 0x0000020c, 0x00030010,
++    0x00000004, 0x00000007, 0x00030003, 0x00000002, 0x000001c2, 0x00040005,
++    0x00000004, 0x6e69616d, 0x00000000, 0x00060005, 0x00000025, 0x465f6c67,
++    0x43676172, 0x64726f6f, 0x00000000, 0x00070005, 0x0000002a, 0x72736753,
++    0x73755031, 0x6e6f4368, 0x6e617473, 0x00007374, 0x00070006, 0x0000002a,
++    0x00000000, 0x7074756f, 0x6f5f7475, 0x65736666, 0x00000074, 0x00070006,
++    0x0000002a, 0x00000001, 0x7074756f, 0x735f7475, 0x5f657a69, 0x00766e69,
++    0x00070006, 0x0000002a, 0x00000002, 0x75706e69, 0x69735f74, 0x695f657a,
++    0x0000766e, 0x00060006, 0x0000002a, 0x00000003, 0x75706e69, 0x69735f74,
++    0x0000657a, 0x00070006, 0x0000002a, 0x00000004, 0x65676465, 0x7268745f,
++    0x6f687365, 0x0000646c, 0x00070006, 0x0000002a, 0x00000005, 0x65676465,
++    0x6168735f, 0x656e7072, 0x00007373, 0x00040006, 0x0000002a, 0x00000006,
++    0x00646170, 0x00030005, 0x0000002c, 0x00006370, 0x00040005, 0x0000004e,
++    0x5f637273, 0x00786574, 0x00050005, 0x00000052, 0x5f637273, 0x706d6173,
++    0x00000000, 0x00050005, 0x0000020c, 0x5f74756f, 0x6f6c6f63, 0x00000072,
++    0x00040047, 0x00000025, 0x0000000b, 0x0000000f, 0x00050048, 0x0000002a,
++    0x00000000, 0x00000023, 0x00000010, 0x00050048, 0x0000002a, 0x00000001,
++    0x00000023, 0x00000018, 0x00050048, 0x0000002a, 0x00000002, 0x00000023,
++    0x00000020, 0x00050048, 0x0000002a, 0x00000003, 0x00000023, 0x00000028,
++    0x00050048, 0x0000002a, 0x00000004, 0x00000023, 0x00000030, 0x00050048,
++    0x0000002a, 0x00000005, 0x00000023, 0x00000034, 0x00050048, 0x0000002a,
++    0x00000006, 0x00000023, 0x00000038, 0x00030047, 0x0000002a, 0x00000002,
++    0x00040047, 0x0000004e, 0x00000022, 0x00000000, 0x00040047, 0x0000004e,
++    0x00000021, 0x00000000, 0x00040047, 0x00000052, 0x00000022, 0x00000000,
++    0x00040047, 0x00000052, 0x00000021, 0x00000001, 0x00040047, 0x0000020c,
++    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
++    0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x0004002b, 0x00000006,
++    0x0000000e, 0x40800000, 0x0004002b, 0x00000006, 0x0000001c, 0x3c800000,
++    0x00040017, 0x00000020, 0x00000006, 0x00000002, 0x00040017, 0x00000023,
++    0x00000006, 0x00000004, 0x00040020, 0x00000024, 0x00000001, 0x00000023,
++    0x0004003b, 0x00000024, 0x00000025, 0x00000001, 0x00040015, 0x00000028,
++    0x00000020, 0x00000001, 0x00040017, 0x00000029, 0x00000028, 0x00000002,
++    0x0009001e, 0x0000002a, 0x00000029, 0x00000020, 0x00000020, 0x00000020,
++    0x00000006, 0x00000006, 0x00000020, 0x00040020, 0x0000002b, 0x00000009,
++    0x0000002a, 0x0004003b, 0x0000002b, 0x0000002c, 0x00000009, 0x0004002b,
++    0x00000028, 0x0000002d, 0x00000000, 0x00040020, 0x0000002e, 0x00000009,
++    0x00000029, 0x0004002b, 0x00000028, 0x00000033, 0x00000001, 0x00040020,
++    0x00000034, 0x00000009, 0x00000020, 0x0004002b, 0x00000028, 0x0000003a,
++    0x00000003, 0x0004002b, 0x00000006, 0x00000040, 0x3f000000, 0x0005002c,
++    0x00000020, 0x00000041, 0x00000040, 0x00000040, 0x00040017, 0x00000049,
++    0x00000006, 0x00000003, 0x00090019, 0x0000004c, 0x00000006, 0x00000001,
++    0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x00040020,
++    0x0000004d, 0x00000000, 0x0000004c, 0x0004003b, 0x0000004d, 0x0000004e,
++    0x00000000, 0x0002001a, 0x00000050, 0x00040020, 0x00000051, 0x00000000,
++    0x00000050, 0x0004003b, 0x00000051, 0x00000052, 0x00000000, 0x0003001b,
++    0x00000054, 0x0000004c, 0x0004002b, 0x00000006, 0x0000005f, 0x00000000,
++    0x0004002b, 0x00000006, 0x00000060, 0x3f800000, 0x0005002c, 0x00000020,
++    0x00000061, 0x0000005f, 0x00000060, 0x0004002b, 0x00000028, 0x00000063,
++    0x00000002, 0x0004002b, 0x00000006, 0x0000006d, 0x40000000, 0x0005002c,
++    0x00000020, 0x0000006e, 0x0000006d, 0x00000060, 0x0005002c, 0x00000020,
++    0x00000079, 0x00000060, 0x0000005f, 0x0005002c, 0x00000020, 0x00000084,
++    0x00000060, 0x0000006d, 0x0004002b, 0x00000028, 0x000000e0, 0x00000004,
++    0x00040020, 0x000000e1, 0x00000009, 0x00000006, 0x0005002c, 0x00000020,
++    0x000000ee, 0x00000060, 0x00000060, 0x0004002b, 0x00000006, 0x00000149,
++    0xbf800000, 0x0005002c, 0x00000020, 0x0000014a, 0x00000149, 0x0000005f,
++    0x0005002c, 0x00000020, 0x0000015e, 0x00000149, 0x00000060, 0x0005002c,
++    0x00000020, 0x00000172, 0x0000006d, 0x0000005f, 0x0005002c, 0x00000020,
++    0x00000199, 0x0000005f, 0x00000149, 0x0005002c, 0x00000020, 0x000001ad,
++    0x00000060, 0x00000149, 0x0005002c, 0x00000020, 0x000001c1, 0x0000005f,
++    0x0000006d, 0x0004002b, 0x00000006, 0x000001eb, 0x3727c5ac, 0x0004002b,
++    0x00000028, 0x000001f3, 0x00000005, 0x00040020, 0x0000020b, 0x00000003,
++    0x00000023, 0x0004003b, 0x0000020b, 0x0000020c, 0x00000003, 0x0006002c,
++    0x00000049, 0x00000304, 0x0000005f, 0x0000005f, 0x0000005f, 0x0006002c,
++    0x00000049, 0x00000305, 0x00000060, 0x00000060, 0x00000060, 0x00050036,
++    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
++    0x0004003d, 0x00000023, 0x00000026, 0x00000025, 0x0007004f, 0x00000020,
++    0x00000027, 0x00000026, 0x00000026, 0x00000000, 0x00000001, 0x00050041,
++    0x0000002e, 0x0000002f, 0x0000002c, 0x0000002d, 0x0004003d, 0x00000029,
++    0x00000030, 0x0000002f, 0x0004006f, 0x00000020, 0x00000031, 0x00000030,
++    0x00050083, 0x00000020, 0x00000032, 0x00000027, 0x00000031, 0x00050041,
++    0x00000034, 0x00000035, 0x0000002c, 0x00000033, 0x0004003d, 0x00000020,
++    0x00000036, 0x00000035, 0x00050085, 0x00000020, 0x00000037, 0x00000032,
++    0x00000036, 0x00050041, 0x00000034, 0x0000003b, 0x0000002c, 0x0000003a,
++    0x0004003d, 0x00000020, 0x0000003c, 0x0000003b, 0x00050085, 0x00000020,
++    0x0000003d, 0x00000037, 0x0000003c, 0x00050083, 0x00000020, 0x00000042,
++    0x0000003d, 0x00000041, 0x0006000c, 0x00000020, 0x00000043, 0x00000001,
++    0x00000008, 0x00000042, 0x00050083, 0x00000020, 0x00000048, 0x00000042,
++    0x00000043, 0x0004003d, 0x0000004c, 0x0000004f, 0x0000004e, 0x0004003d,
++    0x00000050, 0x00000053, 0x00000052, 0x00050056, 0x00000054, 0x00000055,
++    0x0000004f, 0x00000053, 0x00050057, 0x00000023, 0x00000057, 0x00000055,
++    0x00000037, 0x0008004f, 0x00000049, 0x00000058, 0x00000057, 0x00000057,
++    0x00000000, 0x00000001, 0x00000002, 0x00050056, 0x00000054, 0x0000005d,
++    0x0000004f, 0x00000053, 0x00050081, 0x00000020, 0x00000062, 0x00000043,
++    0x00000061, 0x00050041, 0x00000034, 0x00000064, 0x0000002c, 0x00000063,
++    0x0004003d, 0x00000020, 0x00000065, 0x00000064, 0x00050085, 0x00000020,
++    0x00000066, 0x00000062, 0x00000065, 0x00060060, 0x00000023, 0x00000067,
++    0x0000005d, 0x00000066, 0x00000033, 0x00050056, 0x00000054, 0x0000006b,
++    0x0000004f, 0x00000053, 0x00050081, 0x00000020, 0x0000006f, 0x00000043,
++    0x0000006e, 0x00050085, 0x00000020, 0x00000072, 0x0000006f, 0x00000065,
++    0x00060060, 0x00000023, 0x00000073, 0x0000006b, 0x00000072, 0x00000033,
++    0x00050056, 0x00000054, 0x00000077, 0x0000004f, 0x00000053, 0x00050081,
++    0x00000020, 0x0000007a, 0x00000043, 0x00000079, 0x00050085, 0x00000020,
++    0x0000007d, 0x0000007a, 0x00000065, 0x00060060, 0x00000023, 0x0000007e,
++    0x00000077, 0x0000007d, 0x00000033, 0x00050056, 0x00000054, 0x00000082,
++    0x0000004f, 0x00000053, 0x00050081, 0x00000020, 0x00000085, 0x00000043,
++    0x00000084, 0x00050085, 0x00000020, 0x00000088, 0x00000085, 0x00000065,
++    0x00060060, 0x00000023, 0x00000089, 0x00000082, 0x00000088, 0x00000033,
++    0x00050051, 0x00000006, 0x0000008e, 0x00000067, 0x00000002, 0x00050051,
++    0x00000006, 0x00000092, 0x00000073, 0x00000003, 0x00050051, 0x00000006,
++    0x00000096, 0x00000067, 0x00000001, 0x00050051, 0x00000006, 0x0000009a,
++    0x00000073, 0x00000000, 0x0007000c, 0x00000006, 0x0000009e, 0x00000001,
++    0x00000025, 0x0000008e, 0x00000092, 0x0007000c, 0x00000006, 0x000000a1,
++    0x00000001, 0x00000025, 0x00000096, 0x0000009a, 0x0007000c, 0x00000006,
++    0x000000a2, 0x00000001, 0x00000025, 0x0000009e, 0x000000a1, 0x0007000c,
++    0x00000006, 0x000000a6, 0x00000001, 0x00000028, 0x0000008e, 0x00000092,
++    0x0007000c, 0x00000006, 0x000000a9, 0x00000001, 0x00000028, 0x00000096,
++    0x0000009a, 0x0007000c, 0x00000006, 0x000000aa, 0x00000001, 0x00000028,
++    0x000000a6, 0x000000a9, 0x00050051, 0x00000006, 0x000000ad, 0x0000007e,
++    0x00000003, 0x00050083, 0x00000006, 0x000000af, 0x000000ad, 0x0000008e,
++    0x0006000c, 0x00000006, 0x000000b0, 0x00000001, 0x00000004, 0x000000af,
++    0x00050051, 0x00000006, 0x000000b2, 0x0000007e, 0x00000002, 0x00050083,
++    0x00000006, 0x000000b4, 0x000000b2, 0x00000092, 0x0006000c, 0x00000006,
++    0x000000b5, 0x00000001, 0x00000004, 0x000000b4, 0x00050081, 0x00000006,
++    0x000000b6, 0x000000b0, 0x000000b5, 0x00050051, 0x00000006, 0x000000b9,
++    0x00000089, 0x00000000, 0x00050083, 0x00000006, 0x000000bb, 0x000000b9,
++    0x00000096, 0x0006000c, 0x00000006, 0x000000bc, 0x00000001, 0x00000004,
++    0x000000bb, 0x00050051, 0x00000006, 0x000000be, 0x00000089, 0x00000001,
++    0x00050083, 0x00000006, 0x000000c0, 0x000000be, 0x0000009a, 0x0006000c,
++    0x00000006, 0x000000c1, 0x00000001, 0x00000004, 0x000000c0, 0x00050081,
++    0x00000006, 0x000000c2, 0x000000bc, 0x000000c1, 0x00050051, 0x00000006,
++    0x000000c5, 0x00000067, 0x00000003, 0x00050083, 0x00000006, 0x000000c7,
++    0x000000c5, 0x0000008e, 0x0006000c, 0x00000006, 0x000000c8, 0x00000001,
++    0x00000004, 0x000000c7, 0x00050051, 0x00000006, 0x000000ca, 0x00000067,
++    0x00000000, 0x00050083, 0x00000006, 0x000000cc, 0x000000ca, 0x00000096,
++    0x0006000c, 0x00000006, 0x000000cd, 0x00000001, 0x00000004, 0x000000cc,
++    0x00050081, 0x00000006, 0x000000ce, 0x000000c8, 0x000000cd, 0x00050051,
++    0x00000006, 0x000000d1, 0x00000073, 0x00000002, 0x00050083, 0x00000006,
++    0x000000d3, 0x000000d1, 0x00000092, 0x0006000c, 0x00000006, 0x000000d4,
++    0x00000001, 0x00000004, 0x000000d3, 0x00050051, 0x00000006, 0x000000d6,
++    0x00000073, 0x00000001, 0x00050083, 0x00000006, 0x000000d8, 0x000000d6,
++    0x0000009a, 0x0006000c, 0x00000006, 0x000000d9, 0x00000001, 0x00000004,
++    0x000000d8, 0x00050081, 0x00000006, 0x000000da, 0x000000d4, 0x000000d9,
++    0x00050081, 0x00000006, 0x000000de, 0x000000ce, 0x000000da, 0x00050085,
++    0x00000006, 0x000000df, 0x00000040, 0x000000de, 0x00050041, 0x000000e1,
++    0x000000e2, 0x0000002c, 0x000000e0, 0x0004003d, 0x00000006, 0x000000e3,
++    0x000000e2, 0x0008000c, 0x00000006, 0x000000e4, 0x00000001, 0x0000002b,
++    0x000000df, 0x000000e3, 0x00000060, 0x00050081, 0x00000006, 0x000000e8,
++    0x000000b6, 0x000000c2, 0x00050085, 0x00000006, 0x000000e9, 0x00000040,
++    0x000000e8, 0x0008000c, 0x00000006, 0x000000ec, 0x00000001, 0x0000002b,
++    0x000000e9, 0x000000e3, 0x00000060, 0x00050081, 0x00000006, 0x000000f0,
++    0x00000060, 0x000000ec, 0x00050081, 0x00000006, 0x000000f2, 0x00000060,
++    0x000000e4, 0x00050050, 0x00000020, 0x000000f3, 0x000000f0, 0x000000f2,
++    0x00050083, 0x00000006, 0x000000f8, 0x000000aa, 0x000000a2, 0x0007000c,
++    0x00000006, 0x000000f9, 0x00000001, 0x00000030, 0x000000e3, 0x000000f8,
++    0x00050050, 0x00000020, 0x000000fa, 0x000000f9, 0x000000f9, 0x0008000c,
++    0x00000020, 0x000000fb, 0x00000001, 0x0000002e, 0x000000ee, 0x000000f3,
++    0x000000fa, 0x0004007f, 0x00000020, 0x00000101, 0x00000048, 0x00050085,
++    0x00000020, 0x00000103, 0x00000101, 0x000000fb, 0x00050094, 0x00000006,
++    0x00000107, 0x00000103, 0x00000103, 0x0008000c, 0x00000006, 0x00000108,
++    0x00000001, 0x0000002b, 0x00000107, 0x0000005f, 0x0000000e, 0x00050083,
++    0x00000006, 0x0000021a, 0x00000108, 0x0000000e, 0x00050085, 0x00000006,
++    0x0000021d, 0x00000108, 0x0000021a, 0x00050083, 0x00000006, 0x0000021f,
++    0x0000021d, 0x0000021a, 0x00050085, 0x00000006, 0x00000222, 0x0000021a,
++    0x0000021a, 0x00050085, 0x00000006, 0x00000225, 0x0000021f, 0x00000222,
++    0x00050085, 0x00000006, 0x00000226, 0x00000225, 0x0000001c, 0x00050085,
++    0x00000006, 0x00000110, 0x00000226, 0x0000008e, 0x00050083, 0x00000020,
++    0x00000114, 0x00000079, 0x00000048, 0x00050085, 0x00000020, 0x00000116,
++    0x00000114, 0x000000fb, 0x00050094, 0x00000006, 0x00000119, 0x00000116,
++    0x00000116, 0x0008000c, 0x00000006, 0x0000011a, 0x00000001, 0x0000002b,
++    0x00000119, 0x0000005f, 0x0000000e, 0x00050083, 0x00000006, 0x0000022c,
++    0x0000011a, 0x0000000e, 0x00050085, 0x00000006, 0x0000022f, 0x0000011a,
++    0x0000022c, 0x00050083, 0x00000006, 0x00000231, 0x0000022f, 0x0000022c,
++    0x00050085, 0x00000006, 0x00000234, 0x0000022c, 0x0000022c, 0x00050085,
++    0x00000006, 0x00000237, 0x00000231, 0x00000234, 0x00050085, 0x00000006,
++    0x00000238, 0x00000237, 0x0000001c, 0x00050081, 0x00000006, 0x0000011f,
++    0x00000226, 0x00000238, 0x00050085, 0x00000006, 0x00000122, 0x00000238,
++    0x00000092, 0x00050081, 0x00000006, 0x00000124, 0x00000110, 0x00000122,
++    0x00050083, 0x00000020, 0x00000126, 0x00000061, 0x00000048, 0x00050085,
++    0x00000020, 0x00000128, 0x00000126, 0x000000fb, 0x00050094, 0x00000006,
++    0x0000012b, 0x00000128, 0x00000128, 0x0008000c, 0x00000006, 0x0000012c,
++    0x00000001, 0x0000002b, 0x0000012b, 0x0000005f, 0x0000000e, 0x00050083,
++    0x00000006, 0x0000023e, 0x0000012c, 0x0000000e, 0x00050085, 0x00000006,
++    0x00000241, 0x0000012c, 0x0000023e, 0x00050083, 0x00000006, 0x00000243,
++    0x00000241, 0x0000023e, 0x00050085, 0x00000006, 0x00000246, 0x0000023e,
++    0x0000023e, 0x00050085, 0x00000006, 0x00000249, 0x00000243, 0x00000246,
++    0x00050085, 0x00000006, 0x0000024a, 0x00000249, 0x0000001c, 0x00050081,
++    0x00000006, 0x00000131, 0x0000011f, 0x0000024a, 0x00050085, 0x00000006,
++    0x00000134, 0x0000024a, 0x00000096, 0x00050081, 0x00000006, 0x00000136,
++    0x00000124, 0x00000134, 0x00050083, 0x00000020, 0x00000138, 0x000000ee,
++    0x00000048, 0x00050085, 0x00000020, 0x0000013a, 0x00000138, 0x000000fb,
++    0x00050094, 0x00000006, 0x0000013d, 0x0000013a, 0x0000013a, 0x0008000c,
++    0x00000006, 0x0000013e, 0x00000001, 0x0000002b, 0x0000013d, 0x0000005f,
++    0x0000000e, 0x00050083, 0x00000006, 0x00000250, 0x0000013e, 0x0000000e,
++    0x00050085, 0x00000006, 0x00000253, 0x0000013e, 0x00000250, 0x00050083,
++    0x00000006, 0x00000255, 0x00000253, 0x00000250, 0x00050085, 0x00000006,
++    0x00000258, 0x00000250, 0x00000250, 0x00050085, 0x00000006, 0x0000025b,
++    0x00000255, 0x00000258, 0x00050085, 0x00000006, 0x0000025c, 0x0000025b,
++    0x0000001c, 0x00050081, 0x00000006, 0x00000143, 0x00000131, 0x0000025c,
++    0x00050085, 0x00000006, 0x00000146, 0x0000025c, 0x0000009a, 0x00050081,
++    0x00000006, 0x00000148, 0x00000136, 0x00000146, 0x00050083, 0x00000020,
++    0x0000014c, 0x0000014a, 0x00000048, 0x00050085, 0x00000020, 0x0000014e,
++    0x0000014c, 0x000000fb, 0x00050094, 0x00000006, 0x00000151, 0x0000014e,
++    0x0000014e, 0x0008000c, 0x00000006, 0x00000152, 0x00000001, 0x0000002b,
++    0x00000151, 0x0000005f, 0x0000000e, 0x00050083, 0x00000006, 0x00000262,
++    0x00000152, 0x0000000e, 0x00050085, 0x00000006, 0x00000265, 0x00000152,
++    0x00000262, 0x00050083, 0x00000006, 0x00000267, 0x00000265, 0x00000262,
++    0x00050085, 0x00000006, 0x0000026a, 0x00000262, 0x00000262, 0x00050085,
++    0x00000006, 0x0000026d, 0x00000267, 0x0000026a, 0x00050085, 0x00000006,
++    0x0000026e, 0x0000026d, 0x0000001c, 0x00050081, 0x00000006, 0x00000157,
++    0x00000143, 0x0000026e, 0x00050085, 0x00000006, 0x0000015b, 0x0000026e,
++    0x000000c5, 0x00050081, 0x00000006, 0x0000015d, 0x00000148, 0x0000015b,
++    0x00050083, 0x00000020, 0x00000160, 0x0000015e, 0x00000048, 0x00050085,
++    0x00000020, 0x00000162, 0x00000160, 0x000000fb, 0x00050094, 0x00000006,
++    0x00000165, 0x00000162, 0x00000162, 0x0008000c, 0x00000006, 0x00000166,
++    0x00000001, 0x0000002b, 0x00000165, 0x0000005f, 0x0000000e, 0x00050083,
++    0x00000006, 0x00000274, 0x00000166, 0x0000000e, 0x00050085, 0x00000006,
++    0x00000277, 0x00000166, 0x00000274, 0x00050083, 0x00000006, 0x00000279,
++    0x00000277, 0x00000274, 0x00050085, 0x00000006, 0x0000027c, 0x00000274,
++    0x00000274, 0x00050085, 0x00000006, 0x0000027f, 0x00000279, 0x0000027c,
++    0x00050085, 0x00000006, 0x00000280, 0x0000027f, 0x0000001c, 0x00050081,
++    0x00000006, 0x0000016b, 0x00000157, 0x00000280, 0x00050085, 0x00000006,
++    0x0000016f, 0x00000280, 0x000000ca, 0x00050081, 0x00000006, 0x00000171,
++    0x0000015d, 0x0000016f, 0x00050083, 0x00000020, 0x00000174, 0x00000172,
++    0x00000048, 0x00050085, 0x00000020, 0x00000176, 0x00000174, 0x000000fb,
++    0x00050094, 0x00000006, 0x00000179, 0x00000176, 0x00000176, 0x0008000c,
++    0x00000006, 0x0000017a, 0x00000001, 0x0000002b, 0x00000179, 0x0000005f,
++    0x0000000e, 0x00050083, 0x00000006, 0x00000286, 0x0000017a, 0x0000000e,
++    0x00050085, 0x00000006, 0x00000289, 0x0000017a, 0x00000286, 0x00050083,
++    0x00000006, 0x0000028b, 0x00000289, 0x00000286, 0x00050085, 0x00000006,
++    0x0000028e, 0x00000286, 0x00000286, 0x00050085, 0x00000006, 0x00000291,
++    0x0000028b, 0x0000028e, 0x00050085, 0x00000006, 0x00000292, 0x00000291,
++    0x0000001c, 0x00050081, 0x00000006, 0x0000017f, 0x0000016b, 0x00000292,
++    0x00050085, 0x00000006, 0x00000183, 0x00000292, 0x000000d1, 0x00050081,
++    0x00000006, 0x00000185, 0x00000171, 0x00000183, 0x00050083, 0x00000020,
++    0x00000187, 0x0000006e, 0x00000048, 0x00050085, 0x00000020, 0x00000189,
++    0x00000187, 0x000000fb, 0x00050094, 0x00000006, 0x0000018c, 0x00000189,
++    0x00000189, 0x0008000c, 0x00000006, 0x0000018d, 0x00000001, 0x0000002b,
++    0x0000018c, 0x0000005f, 0x0000000e, 0x00050083, 0x00000006, 0x00000298,
++    0x0000018d, 0x0000000e, 0x00050085, 0x00000006, 0x0000029b, 0x0000018d,
++    0x00000298, 0x00050083, 0x00000006, 0x0000029d, 0x0000029b, 0x00000298,
++    0x00050085, 0x00000006, 0x000002a0, 0x00000298, 0x00000298, 0x00050085,
++    0x00000006, 0x000002a3, 0x0000029d, 0x000002a0, 0x00050085, 0x00000006,
++    0x000002a4, 0x000002a3, 0x0000001c, 0x00050081, 0x00000006, 0x00000192,
++    0x0000017f, 0x000002a4, 0x00050085, 0x00000006, 0x00000196, 0x000002a4,
++    0x000000d6, 0x00050081, 0x00000006, 0x00000198, 0x00000185, 0x00000196,
++    0x00050083, 0x00000020, 0x0000019b, 0x00000199, 0x00000048, 0x00050085,
++    0x00000020, 0x0000019d, 0x0000019b, 0x000000fb, 0x00050094, 0x00000006,
++    0x000001a0, 0x0000019d, 0x0000019d, 0x0008000c, 0x00000006, 0x000001a1,
++    0x00000001, 0x0000002b, 0x000001a0, 0x0000005f, 0x0000000e, 0x00050083,
++    0x00000006, 0x000002aa, 0x000001a1, 0x0000000e, 0x00050085, 0x00000006,
++    0x000002ad, 0x000001a1, 0x000002aa, 0x00050083, 0x00000006, 0x000002af,
++    0x000002ad, 0x000002aa, 0x00050085, 0x00000006, 0x000002b2, 0x000002aa,
++    0x000002aa, 0x00050085, 0x00000006, 0x000002b5, 0x000002af, 0x000002b2,
++    0x00050085, 0x00000006, 0x000002b6, 0x000002b5, 0x0000001c, 0x00050081,
++    0x00000006, 0x000001a6, 0x00000192, 0x000002b6, 0x00050085, 0x00000006,
++    0x000001aa, 0x000002b6, 0x000000ad, 0x00050081, 0x00000006, 0x000001ac,
++    0x00000198, 0x000001aa, 0x00050083, 0x00000020, 0x000001af, 0x000001ad,
++    0x00000048, 0x00050085, 0x00000020, 0x000001b1, 0x000001af, 0x000000fb,
++    0x00050094, 0x00000006, 0x000001b4, 0x000001b1, 0x000001b1, 0x0008000c,
++    0x00000006, 0x000001b5, 0x00000001, 0x0000002b, 0x000001b4, 0x0000005f,
++    0x0000000e, 0x00050083, 0x00000006, 0x000002bc, 0x000001b5, 0x0000000e,
++    0x00050085, 0x00000006, 0x000002bf, 0x000001b5, 0x000002bc, 0x00050083,
++    0x00000006, 0x000002c1, 0x000002bf, 0x000002bc, 0x00050085, 0x00000006,
++    0x000002c4, 0x000002bc, 0x000002bc, 0x00050085, 0x00000006, 0x000002c7,
++    0x000002c1, 0x000002c4, 0x00050085, 0x00000006, 0x000002c8, 0x000002c7,
++    0x0000001c, 0x00050081, 0x00000006, 0x000001ba, 0x000001a6, 0x000002c8,
++    0x00050085, 0x00000006, 0x000001be, 0x000002c8, 0x000000b2, 0x00050081,
++    0x00000006, 0x000001c0, 0x000001ac, 0x000001be, 0x00050083, 0x00000020,
++    0x000001c3, 0x000001c1, 0x00000048, 0x00050085, 0x00000020, 0x000001c5,
++    0x000001c3, 0x000000fb, 0x00050094, 0x00000006, 0x000001c8, 0x000001c5,
++    0x000001c5, 0x0008000c, 0x00000006, 0x000001c9, 0x00000001, 0x0000002b,
++    0x000001c8, 0x0000005f, 0x0000000e, 0x00050083, 0x00000006, 0x000002ce,
++    0x000001c9, 0x0000000e, 0x00050085, 0x00000006, 0x000002d1, 0x000001c9,
++    0x000002ce, 0x00050083, 0x00000006, 0x000002d3, 0x000002d1, 0x000002ce,
++    0x00050085, 0x00000006, 0x000002d6, 0x000002ce, 0x000002ce, 0x00050085,
++    0x00000006, 0x000002d9, 0x000002d3, 0x000002d6, 0x00050085, 0x00000006,
++    0x000002da, 0x000002d9, 0x0000001c, 0x00050081, 0x00000006, 0x000001ce,
++    0x000001ba, 0x000002da, 0x00050085, 0x00000006, 0x000001d2, 0x000002da,
++    0x000000b9, 0x00050081, 0x00000006, 0x000001d4, 0x000001c0, 0x000001d2,
++    0x00050083, 0x00000020, 0x000001d6, 0x00000084, 0x00000048, 0x00050085,
++    0x00000020, 0x000001d8, 0x000001d6, 0x000000fb, 0x00050094, 0x00000006,
++    0x000001db, 0x000001d8, 0x000001d8, 0x0008000c, 0x00000006, 0x000001dc,
++    0x00000001, 0x0000002b, 0x000001db, 0x0000005f, 0x0000000e, 0x00050083,
++    0x00000006, 0x000002e0, 0x000001dc, 0x0000000e, 0x00050085, 0x00000006,
++    0x000002e3, 0x000001dc, 0x000002e0, 0x00050083, 0x00000006, 0x000002e5,
++    0x000002e3, 0x000002e0, 0x00050085, 0x00000006, 0x000002e8, 0x000002e0,
++    0x000002e0, 0x00050085, 0x00000006, 0x000002eb, 0x000002e5, 0x000002e8,
++    0x00050085, 0x00000006, 0x000002ec, 0x000002eb, 0x0000001c, 0x00050081,
++    0x00000006, 0x000001e1, 0x000001ce, 0x000002ec, 0x00050085, 0x00000006,
++    0x000001e5, 0x000002ec, 0x000000be, 0x00050081, 0x00000006, 0x000001e7,
++    0x000001d4, 0x000001e5, 0x0007000c, 0x00000006, 0x000001ec, 0x00000001,
++    0x00000028, 0x000001e1, 0x000001eb, 0x00050088, 0x00000006, 0x000001ed,
++    0x000001e7, 0x000001ec, 0x00050051, 0x00000006, 0x000001f1, 0x00000057,
++    0x00000001, 0x00050083, 0x00000006, 0x000001f2, 0x000001ed, 0x000001f1,
++    0x00050041, 0x000000e1, 0x000001f4, 0x0000002c, 0x000001f3, 0x0004003d,
++    0x00000006, 0x000001f5, 0x000001f4, 0x00050085, 0x00000006, 0x000001f6,
++    0x000001f2, 0x000001f5, 0x00060050, 0x00000049, 0x000001fa, 0x000001f6,
++    0x000001f6, 0x000001f6, 0x00050081, 0x00000049, 0x000001fb, 0x00000058,
++    0x000001fa, 0x00050083, 0x00000006, 0x00000200, 0x000000a2, 0x000001f1,
++    0x00060050, 0x00000049, 0x00000201, 0x00000200, 0x00000200, 0x00000200,
++    0x00050081, 0x00000049, 0x00000202, 0x00000058, 0x00000201, 0x00050083,
++    0x00000006, 0x00000207, 0x000000aa, 0x000001f1, 0x00060050, 0x00000049,
++    0x00000208, 0x00000207, 0x00000207, 0x00000207, 0x00050081, 0x00000049,
++    0x00000209, 0x00000058, 0x00000208, 0x0008000c, 0x00000049, 0x0000020a,
++    0x00000001, 0x0000002b, 0x000001fb, 0x00000202, 0x00000209, 0x0008000c,
++    0x00000049, 0x00000210, 0x00000001, 0x0000002b, 0x0000020a, 0x00000304,
++    0x00000305, 0x00050051, 0x00000006, 0x00000211, 0x00000210, 0x00000000,
++    0x00050051, 0x00000006, 0x00000212, 0x00000210, 0x00000001, 0x00050051,
++    0x00000006, 0x00000213, 0x00000210, 0x00000002, 0x00070050, 0x00000023,
++    0x00000214, 0x00000211, 0x00000212, 0x00000213, 0x00000060, 0x0003003e,
++    0x0000020c, 0x00000214, 0x000100fd, 0x00010038,
++};
 diff --git a/sdk/src/ui/switch_perf.cpp b/sdk/src/ui/switch_perf.cpp
 index 1976e72..8d63b99 100644
 --- a/sdk/src/ui/switch_perf.cpp
@@ -75825,7 +77584,7 @@ index f31eb56..0456b6c 100644
    // supported by the device.
  #define XE_UI_VULKAN_FUNCTION_PROMOTED(extension_name, core_name) \
 diff --git a/sdk/src/ui/vulkan/vulkan_presenter.cpp b/sdk/src/ui/vulkan/vulkan_presenter.cpp
-index 84fa5ee..d8c15ab 100644
+index 84fa5ee..521cdd5 100644
 --- a/sdk/src/ui/vulkan/vulkan_presenter.cpp
 +++ b/sdk/src/ui/vulkan/vulkan_presenter.cpp
 @@ -9,6 +9,7 @@
@@ -75845,7 +77604,15 @@ index 84fa5ee..d8c15ab 100644
  #define REX_PRESENT_PAINTED_DEFAULT_PROFILE true
  #else
  #define REX_PRESENT_PAINTED_DEFAULT_PROFILE false
-@@ -927,9 +928,9 @@ bool VulkanPresenter::CaptureGuestOutput(RawImage& image_out) {
+@@ -255,6 +256,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FfxVkGetDeviceProcAddrCompat(VkDevice d
+ namespace shaders {
+ #include "../shaders/vulkan_spirv/guest_output_bilinear_dither_ps.h"
+ #include "../shaders/vulkan_spirv/guest_output_bilinear_ps.h"
++#include "../shaders/vulkan_spirv/guest_output_sgsr1_ps.h"
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+ #include "../shaders/vulkan_spirv/guest_output_ffx_cas_resample_dither_ps.h"
+ #include "../shaders/vulkan_spirv/guest_output_ffx_cas_resample_ps.h"
+@@ -927,9 +929,9 @@ bool VulkanPresenter::CaptureGuestOutput(RawImage& image_out) {
        VkResult submit_result;
        {
          const VulkanDevice::Queue::Acquisition queue_acquisition =
@@ -75857,7 +77624,7 @@ index 84fa5ee..d8c15ab 100644
        }
        if (submit_result != VK_SUCCESS) {
          REXLOG_ERROR(
-@@ -1398,6 +1399,7 @@ void VulkanPresenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
+@@ -1398,6 +1400,7 @@ void VulkanPresenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
  }
  
  void VulkanPresenter::SealRefreshesAndWait() {
@@ -75865,7 +77632,7 @@ index 84fa5ee..d8c15ab 100644
    if (!refreshes_no_seal_.exchange(false, std::memory_order_relaxed)) {
      // Nothing is unsealed: either there has been no refresh since the last seal, or lazy sealing is
      // off and every refresh already carried its own fence.
-@@ -1419,9 +1421,9 @@ void VulkanPresenter::SealRefreshesAndWait() {
+@@ -1419,9 +1422,9 @@ void VulkanPresenter::SealRefreshesAndWait() {
          guest_output_image_refresher_submission_tracker_.AcquireFenceToAdvanceSubmission());
      {
        const VulkanDevice::Queue::Acquisition queue_acquisition =
@@ -75877,7 +77644,7 @@ index 84fa5ee..d8c15ab 100644
            VK_SUCCESS) {
          // Same as before: the refresh commands will still run, but this fence stays
          // unsignaled and there is nothing to wait for. It is reported because here it is
-@@ -1440,6 +1442,7 @@ void VulkanPresenter::SealRefreshesAndWait() {
+@@ -1440,6 +1443,7 @@ void VulkanPresenter::SealRefreshesAndWait() {
  bool VulkanPresenter::RefreshGuestOutputImpl(
      uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
      std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) {
@@ -75885,7 +77652,7 @@ index 84fa5ee..d8c15ab 100644
    assert_not_zero(frontbuffer_width);
    assert_not_zero(frontbuffer_height);
    VkExtent2D max_framebuffer_extent = util::GetMax2DFramebufferExtent(vulkan_device_->properties());
-@@ -1512,9 +1515,9 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
+@@ -1512,9 +1516,9 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
      VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
          guest_output_image_refresher_submission_tracker_.AcquireFenceToAdvanceSubmission());
      const VulkanDevice::Queue::Acquisition queue_acquisition =
@@ -75897,7 +77664,7 @@ index 84fa5ee..d8c15ab 100644
          VK_SUCCESS) {
        fence_acqusition.SubmissionSucceededSignalFailed();
      }
-@@ -2000,6 +2003,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+@@ -2000,6 +2004,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
  }
  
  Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
@@ -75907,7 +77674,7 @@ index 84fa5ee..d8c15ab 100644
    // First mark of the fine-grained breakdown. With the switch off this is just a bool.
    uint64_t profile = PaintedNow();
  
-@@ -2067,6 +2073,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2067,6 +2074,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
      ++paint_context_.early_hits;
    } else {
      ++paint_context_.early_failures;
@@ -75915,7 +77682,26 @@ index 84fa5ee..d8c15ab 100644
      acquire_result = dfn.vkAcquireNextImageKHR(
          device, paint_context_.swapchain, UINT64_MAX, acquisition_in_cpu ? VK_NULL_HANDLE : acquire_semaphore,
          acquisition_in_cpu ? acquire_fence : VK_NULL_HANDLE, &swapchain_image_index);
-@@ -2737,13 +2744,13 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2562,6 +2570,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+           uint32_t effect_constants_size = 0;
+           union {
+             BilinearConstants bilinear;
++            Sgsr1Constants sgsr1;
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+             CasSharpenConstants cas_sharpen;
+             CasResampleConstants cas_resample;
+@@ -2574,6 +2583,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+               effect_constants_size = sizeof(effect_constants.bilinear);
+               effect_constants.bilinear.Initialize(guest_output_flow, i);
+             } break;
++            case kGuestOutputPaintPipelineLayoutIndexSgsr1: {
++              effect_constants_size = sizeof(effect_constants.sgsr1);
++              effect_constants.sgsr1.Initialize(guest_output_flow, i);
++            } break;
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+             case kGuestOutputPaintPipelineLayoutIndexCasSharpen: {
+               effect_constants_size = sizeof(effect_constants.cas_sharpen);
+@@ -2737,13 +2750,13 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
      VkResult submit_result;
      {
        const VulkanDevice::Queue::Acquisition queue_acquisition =
@@ -75933,7 +77719,7 @@ index 84fa5ee..d8c15ab 100644
            ui_fence_acquisition.SubmissionSucceededSignalFailed();
          }
        }
-@@ -2781,9 +2788,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+@@ -2781,9 +2794,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
    VkResult present_result;
    {
      const VulkanDevice::Queue::Acquisition queue_acquisition =
@@ -75946,6 +77732,27 @@ index 84fa5ee..d8c15ab 100644
      profile = PaintedSpan(kChunkPresent, profile);
    }
    /*
+@@ -2922,6 +2936,9 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
+       case kGuestOutputPaintPipelineLayoutIndexBilinear:
+         guest_output_paint_push_constant_range_ffx.size = sizeof(BilinearConstants);
+         break;
++      case kGuestOutputPaintPipelineLayoutIndexSgsr1:
++        guest_output_paint_push_constant_range_ffx.size = sizeof(Sgsr1Constants);
++        break;
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+       case kGuestOutputPaintPipelineLayoutIndexCasSharpen:
+         guest_output_paint_push_constant_range_ffx.size = sizeof(CasSharpenConstants);
+@@ -2977,6 +2994,10 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
+         shader_module_create_info.codeSize = sizeof(shaders::guest_output_bilinear_dither_ps);
+         shader_module_create_info.pCode = shaders::guest_output_bilinear_dither_ps;
+         break;
++      case GuestOutputPaintEffect::kSgsr1:
++        shader_module_create_info.codeSize = sizeof(shaders::guest_output_sgsr1_ps);
++        shader_module_create_info.pCode = shaders::guest_output_sgsr1_ps;
++        break;
+ #if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kCasSharpen:
+         shader_module_create_info.codeSize = sizeof(shaders::guest_output_ffx_cas_sharpen_ps);
 diff --git a/sdk/src/ui/vulkan/vulkan_submission_tracker.cpp b/sdk/src/ui/vulkan/vulkan_submission_tracker.cpp
 index 07a07b2..8b918f6 100644
 --- a/sdk/src/ui/vulkan/vulkan_submission_tracker.cpp
@@ -76039,52 +77846,3 @@ index 2106800..acd970e 100644
      dfn.vkDestroyImage(device, image, nullptr);
      dfn.vkFreeMemory(device, memory, nullptr);
      return false;
-diff --git a/shaders/XenosRecomp/shader_recompiler.cpp b/shaders/XenosRecomp/shader_recompiler.cpp
-index dacc7a5..08781fc 100644
---- a/shaders/XenosRecomp/shader_recompiler.cpp
-+++ b/shaders/XenosRecomp/shader_recompiler.cpp
-@@ -365,7 +365,10 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
-     {
-     case TextureDimension::Texture2D:
-         // The last argument is 1/size of the slot, so the texture does not have to be queried.
--        print(", float2({}, {}), {}_InvSize", instr.offsetX * 0.5f, instr.offsetY * 0.5f, constNamePtr);
-+        if (instr.opcode == FetchOpcode::GetTextureWeights)
-+            print(", float2({}, {})", instr.offsetX * 0.5f, instr.offsetY * 0.5f);
-+        else
-+            print(", float2({}, {}), {}_InvSize", instr.offsetX * 0.5f, instr.offsetY * 0.5f, constNamePtr);
-         break;
-     case TextureDimension::TextureCube:
-         out += ", cubeMapData";
-@@ -1509,9 +1512,16 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
-         {
-             const char* constantName = reinterpret_cast<const char*>(constantTableData + constantInfo->name);
-             println("\t#define {} (1 << {})", constantName, constantInfo->registerIndex + (isPixelShader ? 16 : 0));
--            // In MASSEFFECT CTAB numbers b0.. and CF uses 128.. for pixels.
--            // The g_Booleans packing keeps its 16 bits per stage.
--            boolConstants.emplace(constantInfo->registerIndex + (isPixelShader ? 128 : 0), constantName);
-+            // CTAB can declare an array spanning multiple boolean registers.
-+            // Mercenaries 2 uses b0..b3 (numPointLights), b4..b6 and b8.
-+            // Register every element; CF uses 128.. for pixel boolean addresses.
-+            const uint32_t first = constantInfo->registerIndex;
-+            const uint32_t count = constantInfo->registerCount;
-+            if (count == 0 || first + count > 16)
-+                throw std::runtime_error("boolean declaration exceeds the shared constant ABI");
-+            for (uint32_t element = 0; element < count; ++element)
-+                boolConstants.emplace(first + element + (isPixelShader ? 128 : 0),
-+                    uint32_t{1} << (first + element + (isPixelShader ? 16 : 0)));
-         }
-     }
- 
-diff --git a/shaders/XenosRecomp/shader_recompiler.h b/shaders/XenosRecomp/shader_recompiler.h
-index e450e48..12fff2d 100644
---- a/shaders/XenosRecomp/shader_recompiler.h
-+++ b/shaders/XenosRecomp/shader_recompiler.h
-@@ -33,7 +33,7 @@ struct ShaderRecompiler : StringBuffer
-     std::unordered_map<uint32_t, VertexElement> vertexElements;
-     std::unordered_map<uint32_t, std::string> interpolators;
-     std::unordered_map<uint32_t, const ConstantInfo*> float4Constants;
--    std::unordered_map<uint32_t, const char*> boolConstants;
-+    std::unordered_map<uint32_t, uint32_t> boolConstants;
-     std::unordered_map<uint32_t, const char*> samplers;
-     // MASSEFFECT: float registers set by the definition table (literal c<N> locals); an undeclared
-     // register outside this set is read from the constant buffer directly.

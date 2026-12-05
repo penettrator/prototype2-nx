@@ -196,10 +196,12 @@ class Renderer {
         ++ps_float_generation_;
       } else if (index < 0x48C0) {
         ++fetch_generation_;
-        uint32_t slot_bit = 1u << ((index - 0x4800) / 6);
+        const uint32_t slot = (index - 0x4800) / 6;
+        uint32_t slot_bit = 1u << slot;
         texture_fetch_dirty_ |= slot_bit;
         vertex_fetch_dirty_ |= slot_bit;
         tb_key_dirty_ |= slot_bit;
+        ++fetch_slot_gen_[slot];
       } else if (index < 0x4928) {
         ++bool_loop_generation_;
       } else {
@@ -237,6 +239,12 @@ class Renderer {
       texture_fetch_dirty_ |= fetch_slots;
       vertex_fetch_dirty_ |= fetch_slots;
       tb_key_dirty_ |= fetch_slots;
+      uint32_t rem = fetch_slots;
+      while (rem) {
+        const uint32_t s = uint32_t(__builtin_ctz(rem));
+        rem &= rem - 1;
+        ++fetch_slot_gen_[s];
+      }
     }
     if (bool_loop) ++bool_loop_generation_;
   }
@@ -273,6 +281,7 @@ class Renderer {
   // PERF pass 53 (R-2): fetch slots written since the texture-binding key memo last read them (only that memo
   // clears bits). Set in the same places as texture_fetch_dirty_.
   uint32_t tb_key_dirty_ = ~0u;
+  uint64_t fetch_slot_gen_[32] = {};
   uint64_t index_generation_ = 1;
   uint64_t vs_float_generation_ = 1;
   uint64_t ps_float_generation_ = 1;

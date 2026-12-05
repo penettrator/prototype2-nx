@@ -1,5 +1,5 @@
 {
-  "version": "1.0",
+  "version": "1.1",
   "kind": "source-and-binary-distribution",
   "platform": "Nintendo Switch",
   "technology": [
@@ -16,12 +16,13 @@
   "applet_memory_helper": "switch/Prototype2/p2mem.nsp (program 010000000050324D)",
   "binary_distribution": "GitHub Releases",
   "resolution": [
-    800,
-    448
+    700,
+    392
   ],
   "upscaling": "FSR 1",
   "optimization": "PGO USE",
   "achievement_notifications": false,
   "video_capture": "off (NACP)",
-  "pgo_profiles": 378
+  "pgo_profiles": 378,
+  "vulkan_driver": "Mesa NVK (Turbo Switch Vulkan v10)"
 }

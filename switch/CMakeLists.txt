@@ -3,7 +3,7 @@
 # separate host step (tools/codegen.ps1) because a cross-built rexglue cannot run here.
 # Scheme follows Mercenaries2-NX app/CMakeLists.txt (see X360_TO_SWITCH_PORTING_GUIDE.md stage 4).
 cmake_minimum_required(VERSION 3.25)
-project(prototype2 VERSION 1.0 LANGUAGES C CXX)
+project(prototype2 VERSION 1.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(P2_PROJECT "${CMAKE_CURRENT_SOURCE_DIR}/../project")
@@ -140,7 +140,7 @@ set_source_files_properties("${P2_PROJECT}/generated/default/prototype2_register
 foreach(t prototype2 prototype2_recomp)
     target_compile_options(${t} PRIVATE -ffp-contract=off -fno-strict-aliasing)
 endforeach()
-rexglue_switch_add_nro(prototype2 NAME "Prototype 2" AUTHOR "penettrator" VERSION "0.5.0" ICON "${CMAKE_CURRENT_SOURCE_DIR}/../extras/icon.jpg")
+rexglue_switch_add_nro(prototype2 NAME "Prototype 2" AUTHOR "penettrator" VERSION "1.1" ICON "${CMAKE_CURRENT_SOURCE_DIR}/../extras/icon.jpg")
 
 option(P2_GUEST_STACK_AUDIT "Instrument generated function returns (diagnostic overhead)" OFF)
 foreach(t prototype2 prototype2_recomp)
@@ -232,6 +232,13 @@ foreach(t prototype2 prototype2_recomp)
 endforeach()
 if(P2_LEAF_LOCALS AND P2_GUEST_STACK_AUDIT)
  message(FATAL_ERROR "Leaf register cache requires context-reading stack diagnostics off")
+endif()
+option(P2_NVK_AB_DIAG "Enable live NVK A/B diagnostic telemetry in switch_nvk_ab.cpp" OFF)
+if(P2_NVK_AB_DIAG)
+    target_compile_definitions(prototype2 PRIVATE P2_NVK_AB_DIAG=1)
+    if(TARGET rexglue_switch_startup)
+        target_compile_definitions(rexglue_switch_startup PRIVATE P2_NVK_AB_DIAG=1)
+    endif()
 endif()
 # Diagnostic wrappers preserve all original NVK/WSI/libnx arguments and returns.
 target_link_options(prototype2 PRIVATE "LINKER:--wrap=bqQueueBuffer")

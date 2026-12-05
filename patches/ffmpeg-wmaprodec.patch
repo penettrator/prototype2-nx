@@ -1,0 +1,140 @@
+diff --git a/sdk/thirdparty/FFmpeg/libavcodec/wmaprodec.c b/sdk/thirdparty/FFmpeg/libavcodec/wmaprodec.c
+index 704c0a4..2790384 100644
+--- a/sdk/thirdparty/FFmpeg/libavcodec/wmaprodec.c
++++ b/sdk/thirdparty/FFmpeg/libavcodec/wmaprodec.c
+@@ -87,6 +87,7 @@
+  */
+ 
+ #include <inttypes.h>
++#include <stddef.h>
+ 
+ #include "libavutil/ffmath.h"
+ #include "libavutil/float_dsp.h"
+@@ -2018,6 +2019,36 @@ static void xma_flush(AVCodecContext *avctx)
+     s->current_stream = 0;
+ }
+ 
++static void xmaframes_flush(AVCodecContext *avctx)
++{
++    WMAProDecodeCtx *s = avctx->priv_data;
++    const int8_t nb_channels = s->nb_channels;
++    const uint16_t spf = s->samples_per_frame;
++    int i;
++
++    init_put_bits(&s->pb, s->frame_data, MAX_FRAMESIZE);
++
++    /* Zero packet, frame and subframe decode state while preserving read-only init fields
++     * (avctx..subwoofer_cutoffs and nb_channels). */
++    memset(&s->pgb, 0, offsetof(WMAProDecodeCtx, chgroup) - offsetof(WMAProDecodeCtx, pgb));
++    s->nb_channels = nb_channels;
++
++    if (nb_channels > 0 && nb_channels <= WMAPRO_MAX_CHANNELS) {
++        size_t out_samples = (size_t)spf + ((size_t)spf >> 1);
++        if (out_samples > WMAPRO_BLOCK_MAX_SIZE + WMAPRO_BLOCK_MAX_SIZE / 2)
++            out_samples = WMAPRO_BLOCK_MAX_SIZE + WMAPRO_BLOCK_MAX_SIZE / 2;
++        memset(s->chgroup, 0, (size_t)nb_channels * sizeof(WMAProChannelGrp));
++        for (i = 0; i < nb_channels; i++) {
++            memset(&s->channel[i], 0, offsetof(WMAProChannelCtx, out));
++            memset(s->channel[i].out, 0, out_samples * sizeof(*s->channel[i].out));
++            s->channel[i].prev_block_len = (int16_t)spf;
++        }
++    }
++
++    s->packet_loss = 1;
++    s->skip_frame = 0;
++}
++
+ static av_cold int xmaframes_decode_init(AVCodecContext* avctx)
+ {
+     WMAProDecodeCtx *s = avctx->priv_data;
+@@ -2079,7 +2110,15 @@ static int xmaframes_decode_packet(AVCodecContext *avctx, void *data,
+       return AVERROR_INVALIDDATA;
+     }
+ 
+-    save_bits(s, gb, xma_frame_len, 0);
++    if (xma_frame_len <= 0 || ((padding_start + xma_frame_len + 7) >> 3) > MAX_FRAMESIZE) {
++        avpriv_request_sample(avctx, "Too small input buffer");
++        s->packet_loss = 1;
++        return AVERROR_INVALIDDATA;
++    }
++    s->frame_offset = padding_start;
++    s->num_saved_bits = padding_start + xma_frame_len;
++    init_get_bits(&s->gb, avpkt->data + 1, s->num_saved_bits);
++    skip_bits(&s->gb, s->frame_offset);
+ 
+     /** get output buffer */
+     frame->nb_samples = s->samples_per_frame;
+@@ -2093,6 +2132,65 @@ static int xmaframes_decode_packet(AVCodecContext *avctx, void *data,
+     return avpkt->size;
+ }
+ 
++int ff_xmaframes_decode_direct(AVCodecContext *avctx, const uint8_t *buf, int buf_size,
++                               float *out_ch0, float *out_ch1, int *got_frame_ptr)
++{
++    WMAProDecodeCtx *s;
++    GetBitContext *gb;
++    AVFrame local_frame;
++    int xma_frame_len = 0;
++    uint8_t padding_start, padding_end = 0;
++
++    if (!got_frame_ptr)
++        return AVERROR(EINVAL);
++    *got_frame_ptr = 0;
++    if (!avctx || !avctx->priv_data || !buf || !out_ch0)
++        return AVERROR(EINVAL);
++    s = avctx->priv_data;
++    if (s->nb_channels < 1 || s->nb_channels > 2 || s->samples_per_frame > 512 ||
++        (s->nb_channels == 2 && !out_ch1))
++        return AVERROR(EINVAL);
++    if (buf_size < 3) {
++        av_log(avctx, AV_LOG_ERROR, "XMA Frame is to small, %d bytes\n", buf_size);
++        return AVERROR_INVALIDDATA;
++    }
++
++    gb = &s->gb;
++    s->buf_bit_size = buf_size << 3;
++    init_get_bits(gb, buf, s->buf_bit_size);
++    padding_start = get_bits(gb, 3);
++    padding_end = get_bits(gb, 3);
++    skip_bits(gb, 2);
++    skip_bits(gb, padding_start);
++
++    xma_frame_len = show_bits(gb, s->log2_frame_size);
++    if (s->buf_bit_size != 8 + padding_start + xma_frame_len + padding_end) {
++        av_log(avctx, AV_LOG_ERROR, "XMA Frame sizing incorrent: \n"
++               "   s->buf_bit_size != (8 + padding_start + xma_frame_len + padding_end)\n"
++               "=> %d != 8 + (%d + %d + %d)\n",
++               s->buf_bit_size, padding_start, xma_frame_len, padding_end);
++        return AVERROR_INVALIDDATA;
++    }
++    if (xma_frame_len <= 0 || ((padding_start + xma_frame_len + 7) >> 3) > MAX_FRAMESIZE) {
++        avpriv_request_sample(avctx, "Too small input buffer");
++        s->packet_loss = 1;
++        return AVERROR_INVALIDDATA;
++    }
++    s->frame_offset = padding_start;
++    s->num_saved_bits = padding_start + xma_frame_len;
++    init_get_bits(&s->gb, buf + 1, s->num_saved_bits);
++    skip_bits(&s->gb, s->frame_offset);
++
++    memset(&local_frame, 0, sizeof(local_frame));
++    local_frame.data[0] = (uint8_t *)out_ch0;
++    local_frame.data[1] = (uint8_t *)out_ch1;
++    local_frame.extended_data = local_frame.data;
++    local_frame.nb_samples = s->samples_per_frame;
++
++    decode_frame(s, &local_frame, got_frame_ptr);
++    return buf_size;
++}
++
+ /**
+  *@brief wmapro decoder
+  */
+@@ -2152,6 +2250,7 @@ AVCodec ff_xmaframes_decoder = {
+     .init           = xmaframes_decode_init,
+     .close          = xmaframes_decode_end,
+     .decode         = xmaframes_decode_packet,
++    .flush          = xmaframes_flush,
+     .capabilities   = AV_CODEC_CAP_DR1,
+     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+     .sample_fmts    = (const enum AVSampleFormat[]) { AV_SAMPLE_FMT_FLTP,

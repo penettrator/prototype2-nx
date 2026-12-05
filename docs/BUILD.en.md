@@ -1,4 +1,4 @@
-# Building Prototype 2 — 1.0
+# Building Prototype 2 — 1.1
 
 [Русский](BUILD.ru.md)
 
@@ -23,7 +23,7 @@ git -C reference/mesa-switch-src apply ../../patches/mesa-switch.patch
 python tools/materialize_dependency_links.py
 ```
 
-The SDK patch includes 65 changed/new files for ARM64, threads, rendering and ordered presentation. Compiled SDK/Mesa libraries are not included in the source package. Preserve global `REX_HAS_FIDELITYFX_SDK=1` in switch/CMakeLists: it changes Presenter layout and needs a full rebuild of dependent targets when changed.
+The SDK patch includes 77 changed/new files (plus `patches/ffmpeg-wmaprodec.patch`, applied automatically during dependency materialization) for ARM64, threads, rendering and ordered presentation. Compiled SDK/Mesa libraries are not included in the source package. Preserve global `REX_HAS_FIDELITYFX_SDK=1` in switch/CMakeLists: it changes Presenter layout and needs a full rebuild of dependent targets when changed.
 
 ## 2. Game data and code generation
 
@@ -63,13 +63,13 @@ Default8compile jobs; adjust with `JOBS=4 bash tools/build_switch.sh`. Uses gues
 
 ## 5. Packaging
 
-Place the NRO and `config/prototype2.toml` in `switch/Prototype2/`, add `p2mem.nsp` (`bash tools/build_p2mem.sh` → `out/p2mem/exefs.nsp`, renamed to `p2mem.nsp`), VERSION 1.0, licenses and bilingual instructions. Public releases must exclude game_root, prod.keys/title.keys and personal saves/logs. For your installation add your own disc data separately. Title takeover needs no NSP forwarder. Distribute checksums with prepared packages.
+Place the NRO and `config/prototype2.toml` in `switch/Prototype2/`, add `p2mem.nsp` (`bash tools/build_p2mem.sh` → `out/p2mem/exefs.nsp`, renamed to `p2mem.nsp`), VERSION 1.1, licenses and bilingual instructions. Public releases must exclude game_root, prod.keys/title.keys and personal saves/logs. For your installation add your own disc data separately. Title takeover needs no NSP forwarder. Distribute checksums with prepared packages.
 
 ## Source layout
 
-`project/src`: handwritten hooks/native renderer; `switch`: CMake/Horizon; `tools`: code generation/build/checks; `patches`: SDK/Mesa changes; `config`: 1.0 settings; `docs`:RU/EN. Building never automatically connects to the Switch or overwrites the SD.
+`project/src`: handwritten hooks/native renderer; `switch`: CMake/Horizon; `tools`: code generation/build/checks; `patches`: SDK/Mesa changes; `config`: 1.1 settings; `docs`:RU/EN. Building never automatically connects to the Switch or overwrites the SD.
 
-## NSP forwarder 1.0
+## NSP forwarder 1.1
 
 After building an NRO with an icon/NACP, use Git Bash, Git, Docker and your own prod.keys:
 

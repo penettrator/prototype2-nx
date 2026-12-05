@@ -90,6 +90,7 @@ extern "C" void P2GpuWaitFenceSite(int64_t delta,uint64_t start){
 }
 #if defined(__SWITCH__)
 #include <switch.h>
+extern "C" void P2NvkAbOnPresent(void);
 extern "C" Result __real_bqQueueBuffer(Binder*,s32,const BqBufferInput*,BqBufferOutput*);
-extern "C" Result __wrap_bqQueueBuffer(Binder* b,s32 slot,const BqBufferInput* i,BqBufferOutput* o){Scope s(BQQueueBuffer);return __real_bqQueueBuffer(b,slot,i,o);}
+extern "C" Result __wrap_bqQueueBuffer(Binder* b,s32 slot,const BqBufferInput* i,BqBufferOutput* o){Result r; {Scope s(BQQueueBuffer);r=__real_bqQueueBuffer(b,slot,i,o);} P2NvkAbOnPresent(); return r;}
 #endif

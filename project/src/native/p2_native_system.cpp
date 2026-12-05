@@ -107,6 +107,9 @@ REXCVAR_DEFINE_UINT32(p2_msr_lock_mode, 2, "Prototype2",
 REXCVAR_DEFINE_BOOL(p2_native_fast_constant_writes, false, "Prototype2",
                     "Shader-constant register writes from the ring in one pass with local stream state; restart required")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_fast_constant_neon, false, "Prototype2",
+                    "Use ARM64 NEON 4-word bswap/compare/store in WriteConstantsFast")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_UINT32(p2_native_fast_constant_verify, 20000, "Prototype2",
                       "With p2_native_fast_constant_writes: compare this many first calls against the original loop")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -125,6 +128,8 @@ REXCVAR_DEFINE_BOOL(p2_native_wait_rptr_writeback, false, "Prototype2",
     "Publish the ring read pointer when a PM4 WAIT_REG_MEM has to wait (restart not required)");
 REXCVAR_DEFINE_UINT32(p2_native_wait_reg_mem_sleep_us, 50, "Prototype2",
     "Sleep per poll of a PM4 WAIT_REG_MEM after 64 yields (us); 50 = previous fixed value");
+REXCVAR_DEFINE_UINT32(p2_native_wait_reg_mem_spin_us, 25, "Prototype2",
+    "Bounded cntpct_el0 spin (us) in PM4_WAIT_REG_MEM before Sleep; 0 keeps legacy 64x std::this_thread::yield()");
 REXCVAR_DEFINE_UINT32(p2_native_wait_reg_mem_sleep_alt_us, 50, "Prototype2",
     "With p2_native_rptr_ab_period_s: p2_native_wait_reg_mem_sleep_us of the odd periods");
 REXCVAR_DEFINE_UINT32(p2_native_rptr_ab_period_s, 0, "Prototype2",
@@ -176,6 +181,29 @@ constexpr uint32_t kOutputWidth = 1280;
 constexpr uint32_t kOutputHeight = 720;
 
 std::atomic<uint64_t> g_swaps_presented{0};
+
+inline uint64_t WaitReadTicks() {
+#if defined(__aarch64__)
+  uint64_t tick;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(tick));
+  return tick;
+#else
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      Clock::now().time_since_epoch()).count());
+#endif
+}
+inline uint64_t WaitUsToTicks(uint32_t us) {
+#if defined(__aarch64__)
+  static const uint64_t freq = []() {
+    uint64_t f = 0;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 19200000ull;
+  }();
+  return (uint64_t(us) * freq) / 1000000ull;
+#else
+  return uint64_t(us) * 1000ull;
+#endif
+}
 
 // Big-endian words of a command buffer. In the ring the position wraps around
 // (its size is a power of two); in an indirect buffer it does not.
@@ -468,10 +496,23 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       fast_constant_state_ = REXCVAR_GET(p2_native_fast_constant_writes) ? 1 : 0;
       fast_constant_verify_left_ = REXCVAR_GET(p2_native_fast_constant_verify);
       if (fast_constant_state_ && fast_constant_verify_left_) fast_constant_scratch_.assign(kRegisterCount, 0);
-      REXLOG_WARN("[native] PERF75 fast constant writes={} verify={}", fast_constant_state_ == 1,
-                  fast_constant_verify_left_);
+      bool use_neon = false;
+#if defined(__aarch64__)
+      use_neon = fast_constant_state_ && REXCVAR_GET(p2_native_fast_constant_neon);
+#endif
+      fast_constant_neon_ = use_neon;
+      REXLOG_WARN("[native] PERF75 fast constant writes={} neon={} verify={}", fast_constant_state_ == 1,
+                  use_neon, fast_constant_verify_left_);
     }
     return fast_constant_state_ == 1;
+  }
+  uint32_t RunFastConstantWrites(uint32_t index, uint32_t count, const Reader& data,
+                                 constant_writes::Changes& changes) {
+    return fast_constant_neon_
+        ? constant_writes::Fast<true>(registers_, index, count, data.base, data.mask, data.pos,
+                                      changes)
+        : constant_writes::Fast<false>(registers_, index, count, data.base, data.mask, data.pos,
+                                       changes);
   }
   void WriteConstantsFast(uint32_t index, uint32_t count, Reader& data) {
     namespace cw = constant_writes;
@@ -482,7 +523,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       std::memcpy(ref + index, registers_ + index, size_t(count) * sizeof(uint32_t));
       cw::Changes ref_changes;
       const uint32_t ref_pos = cw::Reference(ref, index, count, data.base, data.mask, data.pos, ref_changes);
-      const uint32_t pos = cw::Fast(registers_, index, count, data.base, data.mask, data.pos, changes);
+      const uint32_t pos = RunFastConstantWrites(index, count, data, changes);
       if (pos != ref_pos || !(changes == ref_changes) ||
           std::memcmp(ref + index, registers_ + index, size_t(count) * sizeof(uint32_t)) != 0) {
         REXLOG_WARN("[native] PERF75 fast constant writes mismatch at {:04X}+{}; original loop restored", index,
@@ -496,7 +537,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         if (!fast_constant_verify_left_) REXLOG_WARN("[native] PERF75 fast constant writes verified");
       }
     } else {
-      data.pos = cw::Fast(registers_, index, count, data.base, data.mask, data.pos, changes);
+      data.pos = RunFastConstantWrites(index, count, data, changes);
     }
     renderer_.ConstantsWritten(changes.vs_float, changes.ps_float, changes.fetch_slots, changes.bool_loop);
   }
@@ -972,6 +1013,8 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         const auto limit = wait_start + kWaitRegMemMax;
         bool waited = false;
         uint32_t wait_sleep_us = 50;
+        uint32_t spin_us = 0;
+        uint64_t spin_deadline = 0;
         uint64_t gpu_wait_blocked=0;uint32_t gpu_wait_kind=p2::gpuwait::WaitMemBlocked;
         for (uint32_t attempt = 0;; ++attempt) {
           if (!(info & 0x10) && poll == rex::graphics::XE_GPU_REG_COHER_STATUS_HOST &&
@@ -999,10 +1042,27 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
             // Idle time: let the draw recording thread empty its queue.
             renderer_.KickRecorder();
           }
+          if (!waited) {
+            spin_us = REXCVAR_GET(p2_native_wait_reg_mem_spin_us);
+            spin_deadline = spin_us > 0 ? (WaitReadTicks() + WaitUsToTicks(spin_us)) : 0;
+          }
           waited = true;
-          // The game usually releases what the ring waits for within tens of
-          // microseconds; yielding first avoids oversleeping each wait.
-          if (attempt < 64) {
+          if (spin_us > 0) {
+            if (spin_deadline != 0) {
+              if ((attempt & 15u) == 0 && WaitReadTicks() >= spin_deadline) {
+                spin_deadline = 0;
+                wait_sleep_us = WaitRegMemSleepUs();
+              } else {
+#if defined(__aarch64__)
+                asm volatile("yield");
+#else
+                std::this_thread::yield();
+#endif
+                continue;
+              }
+            }
+            rex::thread::Sleep(std::chrono::microseconds(wait_sleep_us));
+          } else if (attempt < 64) {
             std::this_thread::yield();
           } else {
             // PERF pass 7: was a fixed 50 us; p2_native_wait_reg_mem_sleep_us (default 50 = unchanged).
@@ -1129,8 +1189,13 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         if (base != UINT32_MAX) {
           const uint8_t* source = memory_->TranslatePhysical(address);
           const uint32_t index = base + (type_index & 0x7FF);
-          for (uint32_t i = 0; i < amount; ++i) {
-            WriteRegister(index + i, rex::memory::load_and_swap<uint32_t>(source + size_t(i) * 4));
+          if (index >= 0x4000 && index + amount <= 0x4928 && FastConstantWrites() && !p2::ringab::Off()) {
+            Reader mem_reader{source, 0, 0, amount};
+            WriteConstantsFast(index, amount, mem_reader);
+          } else {
+            for (uint32_t i = 0; i < amount; ++i) {
+              WriteRegister(index + i, rex::memory::load_and_swap<uint32_t>(source + size_t(i) * 4));
+            }
           }
         }
         break;
@@ -1746,6 +1811,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   std::unique_ptr<rex::graphics::RegisterFile> register_file_;
   uint32_t* registers_;
   int8_t fast_constant_state_ = -1;  // PERF pass 75: -1 = flag not read yet
+  bool fast_constant_neon_ = false;
   uint32_t fast_constant_verify_left_ = 0;
   std::vector<uint32_t> fast_constant_scratch_;
   Renderer renderer_;

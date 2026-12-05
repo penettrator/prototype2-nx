@@ -35,6 +35,42 @@ inline simde__m128i LoadBE(const uint8_t* p) {
 inline simde__m128 Splat0(simde__m128i v) {  // vspltw lane 0 (x86 lane 3 in this layout)
   return simde_mm_castsi128_ps(simde_mm_shuffle_epi32(v, 0xFF));
 }
+inline float32x4_t LoadBE4LE(const uint8_t* p) {
+  return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+}
+inline bool AllEqualBits(const float* p) {
+  uint32_t u[4];
+  std::memcpy(u, p, 16);
+  return u[0] == u[1] && u[0] == u[2] && u[0] == u[3];
+}
+// Loads 4 AABB vectors [W0, W1, W2, W3] in NEON registers and transposes into SoA:
+// out_w2 = val[1] (z), out_w1 = val[2] (y), out_w0 = val[3] (x), matching LoadBE + vld4q_f32.
+inline void Load4BoxesTransposed(const uint8_t* base, const uint32_t box_addrs[4],
+                                 float32x4_t& mn_w2, float32x4_t& mn_w1, float32x4_t& mn_w0,
+                                 float32x4_t& mx_w2, float32x4_t& mx_w1, float32x4_t& mx_w0) {
+  const float32x4_t n0 = LoadBE4LE(base + (box_addrs[0] & ~15u));
+  const float32x4_t n1 = LoadBE4LE(base + (box_addrs[1] & ~15u));
+  const float32x4_t n2 = LoadBE4LE(base + (box_addrs[2] & ~15u));
+  const float32x4_t n3 = LoadBE4LE(base + (box_addrs[3] & ~15u));
+  const float32x4_t x0 = LoadBE4LE(base + (uint32_t(box_addrs[0] + 16) & ~15u));
+  const float32x4_t x1 = LoadBE4LE(base + (uint32_t(box_addrs[1] + 16) & ~15u));
+  const float32x4_t x2 = LoadBE4LE(base + (uint32_t(box_addrs[2] + 16) & ~15u));
+  const float32x4_t x3 = LoadBE4LE(base + (uint32_t(box_addrs[3] + 16) & ~15u));
+  const float32x4_t nt0 = vtrn1q_f32(n0, n1);
+  const float32x4_t nt1 = vtrn2q_f32(n0, n1);
+  const float32x4_t nt2 = vtrn1q_f32(n2, n3);
+  const float32x4_t nt3 = vtrn2q_f32(n2, n3);
+  mn_w0 = vcombine_f32(vget_low_f32(nt0), vget_low_f32(nt2));
+  mn_w1 = vcombine_f32(vget_low_f32(nt1), vget_low_f32(nt3));
+  mn_w2 = vcombine_f32(vget_high_f32(nt0), vget_high_f32(nt2));
+  const float32x4_t xt0 = vtrn1q_f32(x0, x1);
+  const float32x4_t xt1 = vtrn2q_f32(x0, x1);
+  const float32x4_t xt2 = vtrn1q_f32(x2, x3);
+  const float32x4_t xt3 = vtrn2q_f32(x2, x3);
+  mx_w0 = vcombine_f32(vget_low_f32(xt0), vget_low_f32(xt2));
+  mx_w1 = vcombine_f32(vget_low_f32(xt1), vget_low_f32(xt3));
+  mx_w2 = vcombine_f32(vget_high_f32(xt0), vget_high_f32(xt2));
+}
 
 void Native(PPCContext& ctx, uint8_t* base) {
   const uint32_t P = ctx.r3.u32;
@@ -87,6 +123,17 @@ void Native(PPCContext& ctx, uint8_t* base) {
                  float32x4_t y3) {
     return vaddq_f32(vaddq_f32(zero4, vmulq_f32(x1, y1)), vaddq_f32(vmulq_f32(x2, y2), vmulq_f32(x3, y3)));
   };
+  const bool s2c_same = AllEqualBits(s2cf);
+  const float32x4_t s2c_v0 = vdupq_n_f32(s2cf[0]);
+  bool nd_same[6];
+  float32x4_t nd_v0[6], nrm_v[6][3];
+  for (int j = 0; j < 6; ++j) {
+    nd_same[j] = AllEqualBits(nd[j]);
+    nd_v0[j] = vdupq_n_f32(nd[j][0]);
+    nrm_v[j][0] = vdupq_n_f32(nrm[j][1]);
+    nrm_v[j][1] = vdupq_n_f32(nrm[j][2]);
+    nrm_v[j][2] = vdupq_n_f32(nrm[j][3]);
+  }
   for (uint32_t i = 0; i < words; ++i) {
     uint32_t live = Load32(base, a_base + 4 * i) & Load32(base, b_base + 4 * i);
     if (i * 32 + 32 > count) live &= count > i * 32 ? (1u << (count - i * 32)) - 1u : 0u;
@@ -98,37 +145,33 @@ void Native(PPCContext& ctx, uint8_t* base) {
         ks[g++] = uint32_t(__builtin_ctz(live));
         live &= live - 1;
       }
-      alignas(16) float mn[4][4], mx[4][4];  // [object][x86 lane]
-      for (int q = 0; q < 4; ++q) {
-        const uint32_t box = boxes + (i << 10) + 32 * ks[q < g ? q : 0];
-        simde_mm_store_si128((simde__m128i*)mn[q], LoadBE(base + (box & ~15u)));
-        simde_mm_store_si128((simde__m128i*)mx[q], LoadBE(base + (uint32_t(box + 16) & ~15u)));
-      }
-      const float32x4x4_t MN = vld4q_f32(&mn[0][0]), MX = vld4q_f32(&mx[0][0]);  // .val[lane] = 4 objects
-      const float32x4_t e1 = vsubq_f32(MX.val[1], MN.val[1]), e2 = vsubq_f32(MX.val[2], MN.val[2]),
-                        e3 = vsubq_f32(MX.val[3], MN.val[3]);
+      uint32_t box_addrs[4];
+      for (int q = 0; q < 4; ++q) box_addrs[q] = boxes + (i << 10) + 32 * ks[q < g ? q : 0];
+      float32x4_t mn1, mn2, mn3, mx1, mx2, mx3;
+      Load4BoxesTransposed(base, box_addrs, mn1, mn2, mn3, mx1, mx2, mx3);
+      const float32x4_t e1 = vsubq_f32(mx1, mn1), e2 = vsubq_f32(mx2, mn2), e3 = vsubq_f32(mx3, mn3);
       // Each test passes only if all four lanes of the original's compare do (dot3 is broadcast; the other
       // operand's lanes are compared one by one).
       const float32x4_t size = dot(e1, e2, e3, e1, e2, e3);
-      uint32x4_t pass = vcgeq_f32(size, vdupq_n_f32(s2cf[0]));
-      for (int q = 1; q < 4; ++q) pass = vandq_u32(pass, vcgeq_f32(size, vdupq_n_f32(s2cf[q])));
+      uint32x4_t pass = vcgeq_f32(size, s2c_v0);
+      if (!s2c_same) {
+        for (int q = 1; q < 4; ++q) pass = vandq_u32(pass, vcgeq_f32(size, vdupq_n_f32(s2cf[q])));
+      }
       for (int j = 0; j < 6; ++j) {
-        const float32x4_t c1 = msk[j][1] ? MX.val[1] : MN.val[1], c2 = msk[j][2] ? MX.val[2] : MN.val[2],
-                          c3 = msk[j][3] ? MX.val[3] : MN.val[3];
-        const float32x4_t d = dot(c1, c2, c3, vdupq_n_f32(nrm[j][1]), vdupq_n_f32(nrm[j][2]),
-                                  vdupq_n_f32(nrm[j][3]));
-        for (int q = 0; q < 4; ++q) pass = vandq_u32(pass, vcgeq_f32(vdupq_n_f32(nd[j][q]), d));
-        // Every remaining plane only ANDs more predicates into `pass`. If all
-        // four lanes are already rejected, later plane tests cannot restore a
-        // lane, so skip their dot products. Groups with fewer than four live
-        // boxes duplicate lane 0, which is safe: an all-zero vector then means
-        // every real box in the group has failed too.
+        const float32x4_t c1 = msk[j][1] ? mx1 : mn1, c2 = msk[j][2] ? mx2 : mn2,
+                          c3 = msk[j][3] ? mx3 : mn3;
+        const float32x4_t d = dot(c1, c2, c3, nrm_v[j][0], nrm_v[j][1], nrm_v[j][2]);
+        if (nd_same[j]) {
+          pass = vandq_u32(pass, vcgeq_f32(nd_v0[j], d));
+        } else {
+          for (int q = 0; q < 4; ++q) pass = vandq_u32(pass, vcgeq_f32(vdupq_n_f32(nd[j][q]), d));
+        }
         if (j < 5 && vmaxvq_u32(pass) == 0) break;
       }
-      alignas(16) uint32_t ok[4];
-      vst1q_u32(ok, pass);
-      for (int q = 0; q < g; ++q)
-        if (ok[q]) result |= 1u << ks[q];
+      if (vgetq_lane_u32(pass, 0)) result |= 1u << ks[0];
+      if (g > 1 && vgetq_lane_u32(pass, 1)) result |= 1u << ks[1];
+      if (g > 2 && vgetq_lane_u32(pass, 2)) result |= 1u << ks[2];
+      if (g > 3 && vgetq_lane_u32(pass, 3)) result |= 1u << ks[3];
     }
     const uint32_t be = __builtin_bswap32(result);
     std::memcpy(base + uint32_t(c_base + 4 * i), &be, 4);
@@ -234,6 +277,8 @@ bool OccluderNative(PPCContext& ctx, uint8_t* base) {
   }
   const uint32_t boxes = Load32(base, job + 24);
   const float32x4_t zero4 = vdupq_n_f32(0.0f);
+  const bool sign_same =
+      sign_bits[0] == sign_bits[1] && sign_bits[0] == sign_bits[2] && sign_bits[0] == sign_bits[3];
   for (uint32_t i = 0; i < words; ++i) {
     uint32_t r28 = Load32(base, m5 + 4 * i);
     uint32_t r26 = m6 ? Load32(base, m6 + 4 * i) : 0;
@@ -250,36 +295,33 @@ bool OccluderNative(PPCContext& ctx, uint8_t* base) {
         ks[g++] = uint32_t(__builtin_ctz(live));
         live &= live - 1;
       }
-      alignas(16) float mn[4][4], mx[4][4];
-      for (int q = 0; q < 4; ++q) {
-        const uint32_t box = boxes + 1024 * i + 32 * ks[q < g ? q : 0];
-        simde_mm_store_si128((simde__m128i*)mn[q], LoadBE(base + (box & ~15u)));
-        simde_mm_store_si128((simde__m128i*)mx[q], LoadBE(base + (uint32_t(box + 16) & ~15u)));
-      }
-      const float32x4x4_t MN = vld4q_f32(&mn[0][0]), MX = vld4q_f32(&mx[0][0]);
+      uint32_t box_addrs[4];
+      for (int q = 0; q < 4; ++q) box_addrs[q] = boxes + 1024 * i + 32 * ks[q < g ? q : 0];
+      float32x4_t mn1, mn2, mn3, mx1, mx2, mx3;
+      Load4BoxesTransposed(base, box_addrs, mn1, mn2, mn3, mx1, mx2, mx3);
       uint32x4_t occluded = vdupq_n_u32(0);
       for (uint32_t v = 0; v < nvol; ++v) {
         uint32x4_t outside = vdupq_n_u32(0);
         for (uint32_t p = 0; p < counts[v]; ++p) {
           const OccPlane& pl = planes[v][p];
-          const float32x4_t c1 = pl.min1 ? MN.val[1] : MX.val[1], c2 = pl.min2 ? MN.val[2] : MX.val[2],
-                            c3 = pl.min3 ? MN.val[3] : MX.val[3];
+          const float32x4_t c1 = pl.min1 ? mn1 : mx1, c2 = pl.min2 ? mn2 : mx2,
+                            c3 = pl.min3 ? mn3 : mx3;
           const float32x4_t d = vaddq_f32(vaddq_f32(zero4, vmulq_f32(c1, vdupq_n_f32(pl.n1))),
                                           vaddq_f32(vmulq_f32(c2, vdupq_n_f32(pl.n2)), vmulq_f32(c3, vdupq_n_f32(pl.n3))));
-          for (int q = 0; q < 4; ++q) outside = vorrq_u32(outside, vcgtq_f32(d, vdupq_n_f32(pl.nd[q])));
-          // `outside` only gains bits as planes are checked. Once every lane is
-          // outside this volume, no later plane can make any lane occluded by it.
+          if (sign_same) {
+            outside = vorrq_u32(outside, vcgtq_f32(d, vdupq_n_f32(pl.nd[0])));
+          } else {
+            for (int q = 0; q < 4; ++q) outside = vorrq_u32(outside, vcgtq_f32(d, vdupq_n_f32(pl.nd[q])));
+          }
           if (vminvq_u32(outside) == UINT32_MAX) break;
         }
         occluded = vorrq_u32(occluded, vmvnq_u32(outside));
-        // Occlusion is an OR across volumes. If all four lanes are already
-        // occluded, the remaining volumes cannot change the result.
         if (vminvq_u32(occluded) == UINT32_MAX) break;
       }
-      alignas(16) uint32_t occ[4];
-      vst1q_u32(occ, occluded);
-      for (int q = 0; q < g; ++q)
-        if (occ[q]) clear |= 1u << ks[q];
+      if (vgetq_lane_u32(occluded, 0)) clear |= 1u << ks[0];
+      if (g > 1 && vgetq_lane_u32(occluded, 1)) clear |= 1u << ks[1];
+      if (g > 2 && vgetq_lane_u32(occluded, 2)) clear |= 1u << ks[2];
+      if (g > 3 && vgetq_lane_u32(occluded, 3)) clear |= 1u << ks[3];
     }
     r28 &= ~clear;
     r26 &= ~clear;

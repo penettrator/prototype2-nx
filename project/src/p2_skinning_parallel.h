@@ -49,6 +49,17 @@ inline std::condition_variable g_cv;
 inline std::atomic<uint32_t> g_spin_us{150};
 // Optional bounded backoff while the owner waits for the last helper. 0 keeps the historical yield-only path.
 inline std::atomic<uint32_t> g_wait_sleep_us{0};
+// Bounded cntpct_el0 spin in WaitForHelpers before Sleep; 0 keeps the legacy 64-yield path.
+inline std::atomic<uint32_t> g_wait_spin_us{35};
+// Single-owner exclusion: concurrent callers on other threads run sequentially instead of racing on g_task.
+inline std::atomic<bool> g_owner_busy{false};
+struct OwnerGuard {
+  bool locked;
+  explicit OwnerGuard() : locked(!g_owner_busy.exchange(true, std::memory_order_acquire)) {}
+  ~OwnerGuard() {
+    if (locked) g_owner_busy.store(false, std::memory_order_release);
+  }
+};
 inline std::atomic<uint64_t> g_calls{0}, g_split{0}, g_vertices{0}, g_helper_vertices{0};
 inline std::atomic<uint32_t> g_helpers{0};       // helper threads started
 inline std::atomic<uint32_t> g_multi_period{0};  // 0: several helpers whenever started; else in-run A/B period (s)
@@ -68,24 +79,78 @@ inline int64_t Claim(Task* t, bool back) {
   }
 }
 
-inline uint64_t ReadFpcr() { uint64_t v; asm volatile("mrs %0, fpcr" : "=r"(v)); return v; }
-inline void WriteFpcr(uint64_t v) { asm volatile("msr fpcr, %0" : : "r"(v)); }
+inline uint64_t ReadFpcr() {
+#if defined(__aarch64__)
+  uint64_t v;
+  asm volatile("mrs %0, fpcr" : "=r"(v));
+  return v;
+#else
+  return 0;
+#endif
+}
+inline void WriteFpcr(uint64_t v) {
+#if defined(__aarch64__)
+  asm volatile("msr fpcr, %0" : : "r"(v));
+#else
+  (void)v;
+#endif
+}
+
+inline uint64_t ReadTicks() {
+#if defined(__aarch64__)
+  uint64_t tick;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(tick));
+  return tick;
+#else
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+inline uint64_t UsToTicks(uint32_t us) {
+#if defined(__aarch64__)
+  static const uint64_t freq = []() {
+    uint64_t f = 0;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 19200000ull;
+  }();
+  return (uint64_t(us) * freq) / 1000000ull;
+#else
+  return uint64_t(us) * 1000ull;
+#endif
+}
+inline void YieldCpu() {
+#if defined(__aarch64__)
+  asm volatile("yield");
+#else
+  std::this_thread::yield();
+#endif
+}
 
 inline void WaitForHelpers() {
+  const uint32_t spin_us = g_wait_spin_us.load(std::memory_order_relaxed);
   const uint32_t sleep_us = g_wait_sleep_us.load(std::memory_order_relaxed);
-  if (!sleep_us) {
-    while (g_active.load(std::memory_order_seq_cst) != 0) asm volatile("yield");
+  if (spin_us > 0) {
+    if (g_active.load(std::memory_order_seq_cst) == 0) return;
+    const uint64_t deadline = ReadTicks() + UsToTicks(spin_us);
+    uint32_t polls = 0;
+    while (g_active.load(std::memory_order_seq_cst) != 0) {
+      if ((++polls & 15u) == 0 && ReadTicks() >= deadline) break;
+      YieldCpu();
+    }
+    if (g_active.load(std::memory_order_seq_cst) == 0) return;
+  } else if (!sleep_us) {
+    while (g_active.load(std::memory_order_seq_cst) != 0) YieldCpu();
     return;
   }
-  // Preserve the fast completion path. If a helper is still active after 64 scheduler hints, sleep briefly
-  // instead of continuously consuming the owner core; recheck the same seq_cst counter after every sleep.
-  uint32_t yields = 0;
+  uint32_t yields = spin_us ? 64 : 0;
   while (g_active.load(std::memory_order_seq_cst) != 0) {
     if (yields < 64) {
-      asm volatile("yield");
+      YieldCpu();
       ++yields;
-    } else {
+    } else if (sleep_us) {
       rex::thread::Sleep(std::chrono::microseconds(sleep_us));
+    } else {
+      YieldCpu();
     }
   }
 }
@@ -128,7 +193,8 @@ inline void HelperLoop(int priority, uint32_t mask, uint32_t index) {
   RexSwitchSetCurrentThreadPriority(priority);
   // Falls back to cores 1-2 when the process may not use the requested cores (stock hbl: no core 3).
   if (mask && !RexSwitchSetCurrentThreadMask(mask)) RexSwitchSetCurrentThreadMask(0x6);
-  auto last_work = std::chrono::steady_clock::now();
+  uint64_t last_work_ticks = 0;
+  uint32_t polls = 0;
   int current_priority = priority;
   for (;;) {
     if (index == 0) {
@@ -141,36 +207,37 @@ inline void HelperLoop(int priority, uint32_t mask, uint32_t index) {
     Task* t = g_task.load(std::memory_order_acquire);
     // Only the first helper takes single-helper calls (their back-claim fold assumes one helper).
     if (t && !t->part_lo && index != 0) {
-      while (g_task.load(std::memory_order_acquire) == t) asm volatile("yield");
+      while (g_task.load(std::memory_order_acquire) == t) YieldCpu();
       continue;
     }
     if (t) {
       g_active.fetch_add(1, std::memory_order_seq_cst);
       if (g_task.load(std::memory_order_seq_cst) == t) {
         HelperWork(t);
-        last_work = std::chrono::steady_clock::now();
+        last_work_ticks = ReadTicks();
+        polls = 0;
       }
       g_active.fetch_sub(1, std::memory_order_release);
       // Do not take the same finished call again.
-      while (g_task.load(std::memory_order_acquire) == t) asm volatile("yield");
+      while (g_task.load(std::memory_order_acquire) == t) YieldCpu();
       continue;
     }
-    // run66: reading the clock every poll was over half of the helper's time; check it every 256 polls.
-    static thread_local uint32_t polls = 0;
-    if ((++polls & 255) != 0) {
-      asm volatile("yield");
-      continue;
-    }
-    if (std::chrono::steady_clock::now() - last_work <
-        std::chrono::microseconds(g_spin_us.load(std::memory_order_relaxed))) {
-      continue;
+    const uint32_t spin_us = g_spin_us.load(std::memory_order_relaxed);
+    if (last_work_ticks != 0 && spin_us > 0) {
+      if ((++polls & 63u) != 0) {
+        YieldCpu();
+        continue;
+      }
+      if (ReadTicks() - last_work_ticks < UsToTicks(spin_us)) {
+        continue;
+      }
+      last_work_ticks = 0;
     }
     std::unique_lock<std::mutex> lock(g_mutex);
     g_sleeping.fetch_add(1, std::memory_order_seq_cst);
-    g_cv.wait_for(lock, std::chrono::milliseconds(2),
+    g_cv.wait_for(lock, std::chrono::milliseconds(50),
                   [] { return g_task.load(std::memory_order_seq_cst) != nullptr; });
     g_sleeping.fetch_sub(1, std::memory_order_relaxed);
-    last_work = std::chrono::steady_clock::now();
   }
 }
 
@@ -197,10 +264,14 @@ inline bool MultiPhase() {
   if (g_helpers.load(std::memory_order_acquire) < 2) return false;
   const uint32_t period = g_multi_period.load(std::memory_order_relaxed);
   if (!period) return true;
+#if defined(__aarch64__)
   uint64_t tick, freq;
   asm volatile("mrs %0, cntpct_el0" : "=r"(tick));
   asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
   return freq && ((tick / freq / period) & 1) == 0;
+#else
+  return ((ReadTicks() / 1000000000ull / period) & 1) == 0;
+#endif
 }
 
 // The runner given to p2skin::Skin.
@@ -211,6 +282,11 @@ struct Parallel {
     g_calls.fetch_add(1, std::memory_order_relaxed);
     g_vertices.fetch_add(n, std::memory_order_relaxed);
     if (n < min_vertices || !g_started.load(std::memory_order_relaxed)) {
+      range(0u, n, v32, v33);
+      return;
+    }
+    OwnerGuard owner;
+    if (!owner.locked) {
       range(0u, n, v32, v33);
       return;
     }
@@ -231,7 +307,7 @@ struct Parallel {
     t.ends.store((n + kChunk - 1) / kChunk, std::memory_order_relaxed);
     g_task.store(&t, std::memory_order_seq_cst);
     if (g_sleeping.load(std::memory_order_seq_cst)) {
-      std::lock_guard<std::mutex> lock(g_mutex);
+      { std::lock_guard<std::mutex> lock(g_mutex); }
       g_cv.notify_all();
     }
     for (int64_t c; (c = Claim(&t, false)) >= 0;) {
@@ -269,7 +345,7 @@ struct Parallel {
     t.ends.store(chunks, std::memory_order_relaxed);
     g_task.store(&t, std::memory_order_seq_cst);
     if (g_sleeping.load(std::memory_order_seq_cst)) {
-      std::lock_guard<std::mutex> lock(g_mutex);
+      { std::lock_guard<std::mutex> lock(g_mutex); }
       g_cv.notify_all();
     }
     for (int64_t c; (c = Claim(&t, false)) >= 0;) {

@@ -4,6 +4,9 @@
 #include <switch.h>
 #include <atomic>
 #include <cstdio>
+#ifdef P2_NVK_AB_DIAG
+#include <cstring>
+#endif
 #include <malloc.h>
 #include "../project/src/native/staging_reuse_stats.h"
 #include "../project/src/native/frame_pacing_window.h"
@@ -13,6 +16,9 @@ extern "C" bool P2CpuIdleReportEnabled(void);
 #include <rex/ui/switch_saltynx.h>
 #include <rex/ui/switch_sysclk.h>
 extern "C" {
+#ifdef P2_NVK_AB_DIAG
+extern char _start[];
+#endif
 const char* RexSwitchLogDir(void);
 Result __real_threadCreate(Thread*,ThreadFunc,void*,void*,size_t,int,int);
 Result __real_threadClose(Thread*);
@@ -206,12 +212,63 @@ struct TicOverlay {
   }
 };
 
+#ifdef P2_NVK_AB_DIAG
+constexpr size_t kDiagMaxThreads = 64;
+struct DiagThreadSlot {
+  std::atomic<u32> handle{0};
+  u64 entry_pc = 0;
+  char name[48]{};
+};
+DiagThreadSlot g_diag_slots[kDiagMaxThreads];
+u64 g_diag_base = 0;
+u64 g_diag_text_lo = 0;
+u64 g_diag_text_hi = 0;
+
+void DiagRegister(u32 h, const char* initial_name, u64 entry_pc) {
+  if (!h) return;
+  for (auto& s : g_diag_slots) {
+    u32 expected = 0;
+    if (s.handle.compare_exchange_strong(expected, h)) {
+      std::memset(s.name, 0, sizeof(s.name));
+      s.entry_pc = entry_pc;
+      if (initial_name) {
+        std::strncpy(s.name, initial_name, sizeof(s.name) - 1);
+      }
+      return;
+    }
+  }
+}
+
+void DiagUnregister(u32 h) {
+  if (!h) return;
+  for (auto& s : g_diag_slots) {
+    u32 expected = h;
+    if (s.handle.load(std::memory_order_acquire) == h) {
+      s.entry_pc = 0;
+      std::memset(s.name, 0, sizeof(s.name));
+      s.handle.compare_exchange_strong(expected, 0);
+      return;
+    }
+  }
+}
+#endif  // P2_NVK_AB_DIAG
+
 void ReleaseFpsMain(void*) {
  const u64 freq=armGetSystemTickFreq();
  TicOverlay overlay; overlay.Boot(armGetSystemTick());
  while(true){__real_svcSleepThread(1000000000LL);overlay.Step(armGetSystemTick(),freq,true);}
 }
 __attribute__((constructor(102))) void StartReleaseFps() {
+#ifdef P2_NVK_AB_DIAG
+ g_diag_base = reinterpret_cast<u64>(_start);
+ MemoryInfo mi{};
+ u32 page_info = 0;
+ if (R_SUCCEEDED(svcQueryMemory(&mi, &page_info, g_diag_base))) {
+   g_diag_text_lo = mi.addr;
+   g_diag_text_hi = mi.addr + mi.size;
+ }
+ DiagRegister(envGetMainThreadHandle(), "main (UI)", 0);
+#endif
  if(R_SUCCEEDED(__real_threadCreate(&g_thread,ReleaseFpsMain,nullptr,nullptr,0x10000,0x3B,-2)))threadStart(&g_thread);
 }
 } // namespace
@@ -221,7 +278,9 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
                            size_t stack_sz, int prio, int cpuid) {
   const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
   if (R_SUCCEEDED(rc) && t) {
-    // No profiling registration.
+#ifdef P2_NVK_AB_DIAG
+    DiagRegister(t->handle, nullptr, reinterpret_cast<u64>(entry));
+#endif
   } else if (R_FAILED(rc)) {
     // pthread maps several distinct Horizon failures to ENOMEM. Keep the
     // original result and heap counters so allocation and mapping failures
@@ -241,7 +300,9 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
 
 Result __wrap_threadClose(Thread* t) {
   if (t) {
-    // No profiling registration.
+#ifdef P2_NVK_AB_DIAG
+    DiagUnregister(t->handle);
+#endif
   }
   return __real_threadClose(t);
 }
@@ -378,8 +439,51 @@ bool RexSwitchPerfSkip(unsigned bit) {
 }
 
 void RexSwitchPerfSetThreadName(u32 handle, const char* name) {
-  // Disabled in the release mode.
+#ifdef P2_NVK_AB_DIAG
+  if (!handle || !name) return;
+  for (auto& s : g_diag_slots) {
+    if (s.handle.load(std::memory_order_acquire) == handle) {
+      std::strncpy(s.name, name, sizeof(s.name) - 1);
+      s.name[sizeof(s.name) - 1] = '\0';
+      return;
+    }
+  }
+#else
+  (void)handle;
+  (void)name;
+#endif
 }
+
+#ifdef P2_NVK_AB_DIAG
+size_t P2DiagCopyThreads(u32* handles, char names[][48], u64* entry_pcs, size_t cap) {
+  size_t out = 0;
+  for (const auto& s : g_diag_slots) {
+    if (out >= cap) break;
+    const u32 h = s.handle.load(std::memory_order_acquire);
+    if (!h) continue;
+    handles[out] = h;
+    std::memcpy(names[out], s.name, 48);
+    names[out][47] = '\0';
+    if (entry_pcs) entry_pcs[out] = s.entry_pc;
+    ++out;
+  }
+  return out;
+}
+
+void P2DiagGetImageRange(u64* base, u64* text_lo, u64* text_hi) {
+  if (base) *base = g_diag_base;
+  if (text_lo) *text_lo = g_diag_text_lo;
+  if (text_hi) *text_hi = g_diag_text_hi;
+}
+
+Result P2DiagSpawnThread(Thread* t, ThreadFunc entry, void* arg, size_t stack_sz, int prio, int cpuid) {
+  const Result rc = __real_threadCreate(t, entry, arg, nullptr, stack_sz, prio, cpuid);
+  if (R_SUCCEEDED(rc)) {
+    threadStart(t);
+  }
+  return rc;
+}
+#endif  // P2_NVK_AB_DIAG
 
 }  // extern "C"
 

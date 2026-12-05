@@ -13,6 +13,7 @@
 
 #include <rex/ui/gpu_wait_diagnostics.h>
 #include "native_renderer.h"
+#include "fetch_snapshot.h"
 #include "skin_write_log.h"
 #include "skin_gpu_jobs.h"
 #include "native_vk_extra.h"
@@ -22,6 +23,8 @@
 #include "blocking_record_queue.h"
 #include "range_lookup_memo.h"
 #include "submission_stream_guard.h"
+#include "submission_fence_poll.h"
+#include "resolve_descriptor_cache.h"
 #include "shader_role_cache.h"
 #include "lookup_front_cache.h"
 #include "ring_ab.h"
@@ -301,6 +304,12 @@ REXCVAR_DEFINE_BOOL(p2_occlusion_fallback_last, false, "Prototype2",
 REXCVAR_DEFINE_UINT32(p2_ring_hash_memo, 0, "Prototype2",
                       "Texture-binding key of the previous draw reused when its inputs are identical: 0 off, 1 on, "
                       "2 A/B every 30 s");
+REXCVAR_DEFINE_BOOL(p1_fetch_snapshot_sparse, false, "Prototype2",
+                    "Update only dirty slots of the CPU fetch-constant snapshot")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_UINT32(p1_fetch_snapshot_verify, 0, "Prototype2",
+                      "Compare this many incremental CPU fetch snapshots with a full copy")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(p2_pipeline_hash_memo, false, "Prototype2",
                     "Reuse the previous graphics-pipeline key hash when the complete key bytes are identical; restart required")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -310,11 +319,88 @@ REXCVAR_DEFINE_BOOL(p2_occlusion_provisional, false, "Prototype2",
 REXCVAR_DEFINE_BOOL(p2_sun_probe_flip, false, "Prototype2",
                     "B-007 experiment: the sun occlusion probe draws test depth LESS_OR_EQUAL instead of the "
                     "game's GREATER (pipeline state; restart recommended)");
+REXCVAR_DEFINE_BOOL(p2_native_ordered_fence_poll, false, "Prototype2",
+    "Poll Vulkan fences in submission order to skip redundant driver calls");
+REXCVAR_DEFINE_BOOL(p2_native_fence_poll_report, false, "Prototype2",
+    "Report Vulkan fence polls and resolve descriptor reuse every ten seconds");
+REXCVAR_DEFINE_BOOL(p2_native_resolve_descriptor_reuse, false, "Prototype2",
+    "Reuse descriptor sets for direct compute resolves after their submission completes");
 REXCVAR_DEFINE_BOOL(p2_occlusion_report, false, "Prototype2",
                     "Every 10 s: a warning line with occlusion query outcomes (measured, zero, fallback, not "
                     "written) and the draws inside queries without a depth buffer or depth test");
 REXCVAR_DEFINE_UINT32(p2_native_record_passes, 0, "Prototype2",
                     "Pass recorder: 0 immediate, 1 queued, 2 compare in 30-second ABBA windows after submit")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p1_native_queue_color_resolves, false, "Prototype2",
+                    "Record cached single-sample color resolves and barriers on the draw FIFO")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_texture_immutable_trust, false, "Prototype2",
+                    "Trust never-changed static textures/ranges longer (128/512 frames) once verified 16+ times");
+REXCVAR_DEFINE_BOOL(p2_native_fast_state_diff, false, "Prototype2",
+                    "Skip dynamic-state memcmp/memcpy when setup_generation and pass_extent are unchanged")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_tb_front_cache, false, "Prototype2",
+                    "256-entry direct-mapped front cache for texture-binding key skipping XXH3 on repeated materials")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_UINT32(p2_native_tb_front_verify, 0, "Prototype2",
+                      "Verify first N texture-binding front cache hits against XXH3")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_fetch_cross_sub, false, "Prototype2",
+                    "Keep frame-resolved vertex fetch stream positions across mid-frame submissions")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_UINT32(p2_native_fetch_cross_sub_verify, 0, "Prototype2",
+                      "Verify this many cross-submission vertex fetch reuses against full lookup")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_shader_head_cmp, false, "Prototype2",
+                    "Compare first 16 shader microcode words directly instead of XXH3 on same-frame LoadShader hits")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_shader_trust, false, "Prototype2",
+                    "Trust unchanged guest shaders across frames using head+tail words with periodic 1/64 XXH3 recheck")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_UINT32(p2_native_shader_trust_verify, 0, "Prototype2",
+                      "Verify first N cross-frame shader trust hits against full XXH3")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_index_front_cache, false, "Prototype2",
+                    "256-entry direct-mapped front cache for intra-frame index buffer reuse")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_UINT32(p2_native_index_front_verify, 0, "Prototype2",
+                      "Verify first N index front cache hits against full FindRange lookup")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_settled_immutable, false, "Prototype2",
+                    "Escalate never-changed >=1 KiB buffers faster (16/64 frame cadence) in RangeHash")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_skip_redundant_resolve_barrier, false, "Prototype2",
+                    "Emit to_transfer resolve barrier only on transfer-API resolve paths")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p1_native_queue_render_scopes, false, "Prototype2",
+                    "Queue rendering begin/end and attachment clears behind pending draws")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_record_queue_spin, true, "Prototype2",
+                    "Short bounded spin in BlockingRecordQueue Drain/FrontOrWait to avoid mutex ping-pong (rollback: false)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_vertex_front_cache, true, "Prototype2",
+                    "1024-entry intra-frame direct-mapped front cache for vertex buffer fetch lookups when skin_write_log is off (rollback: false)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_UINT32(p2_native_vertex_front_verify, 0, "Prototype2",
+                      "Verify first N vertex front cache hits against full FlatMap64+RangeHash+FindRange lookup")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_shadow_square_detect, false, "Prototype2",
+                    "Recognize dedicated square depth-only shadow RTs (>=512x512, never paired with color) when atlas detection does not match, so shadow_max_cascades skips casters and redundant empty depth resolves")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_skip_depth_prepass_float, false, "Prototype2",
+                    "Extend skip_depth_prepass to float24 (kD24FS8) scene depth targets that have been paired with color and do not use EQUAL color passes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_skip_shadow_drain, true, "Prototype2",
+                    "Fast-skip cached empty/skipped shadow depth resolves before calling cmd()/DrainRecorder() (rollback: false)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_resolve_dedup, false, "Prototype2",
+                    "Count color resolves that repeat an identical (source,dest,rect) earlier in the same frame with no draw/clear to the source since (safe-skip opportunity telemetry; no skipping unless apply)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(p2_native_resolve_dedup_apply, false, "Prototype2",
+                    "Actually skip the redundant color resolves counted by p2_native_resolve_dedup (rollback: false; requires resolve_dedup)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_UINT32(p2_native_record_drain_spin_us, 8, "Prototype2",
+                      "Bounded cntpct_el0 spin (us) in BlockingRecordQueue::Drain before Sleep even when consumer spin is off (rollback: 0)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(p2_native_record_thread, false, "Prototype2",
                     "Make the Vulkan calls of draws on a second thread, so the command ring "
@@ -664,6 +750,12 @@ struct RenderTarget {
   uint32_t width = 0;
   uint32_t height = 0;
   uint64_t last_used_frame = 0;
+  bool ever_paired_with_color = false;
+  bool shadow_casters_since_resolve = false;
+  bool depth_rt_needs_prepass = false;
+  // Bumped on every draw/clear that targets this surface; lets resolve dedup
+  // prove the source content is unchanged since an earlier identical resolve.
+  uint64_t draw_gen = 0;
 };
 
 // The attachments of a rendering scope: color 0-3 and depth.
@@ -739,6 +831,11 @@ struct Renderer::Impl {
     uint64_t sample;  // of all of the code
     uint64_t verified_frame;
     uint64_t head;  // of the first 16 words
+    uint32_t head_words[16] = {};
+    uint32_t head_count = 0;
+    uint32_t tail_words[4] = {};
+    uint32_t tail_count = 0;
+    uint32_t unchanged_frames = 0;
   };
   std::unordered_map<uint64_t, KnownShader> shaders_by_location;
   // PERF pass 75 (p2_native_lookup_front): entries are only inserted or overwritten in place, never erased.
@@ -798,7 +895,7 @@ struct Renderer::Impl {
   VkDescriptorSetLayout layout_shared = VK_NULL_HANDLE;
   VkDescriptorSetLayout layout_constants = VK_NULL_HANDLE;
   uint32_t shared_binding_count = 1;
-  std::unordered_map<uint64_t, VkDescriptorSetLayout> texture_set_layouts;
+  FlatMap64<VkDescriptorSetLayout> texture_set_layouts;
   std::unordered_map<uint64_t, PipelineLayout> pipeline_layouts;
 
   // The stream: one host-visible buffer the shaders read vertices from (as
@@ -864,6 +961,8 @@ struct Renderer::Impl {
                   v.source_width,v.source_height,v.age,v.available);
     }
   }
+  static constexpr uint32_t kResolveSetsPerSlot = 32;
+  using ResolveSets = ResolveDescriptorCache<VkImageView, VkDescriptorSet, kResolveSetsPerSlot>;
   struct Submission {
     VkCommandPool pool = VK_NULL_HANDLE;
     // The main command buffer's own: the setup one is recorded on the ring
@@ -878,6 +977,7 @@ struct Renderer::Impl {
     // Oldest stream position the submission reads.
     uint64_t stream_oldest = 0;
     std::vector<VkDescriptorPool> descriptor_pools;
+    ResolveSets resolve_sets;
     size_t descriptor_pool_used = 0;
     bool timed = false;
     uint32_t occlusion_count = 0;
@@ -887,6 +987,14 @@ struct Renderer::Impl {
   float timestamp_period = 1.0f;
   Submission submissions[kSubmissionSlots];
   uint64_t submission_number = 0;  // the one being recorded, if recording
+  bool ordered_fence_poll = false;
+  bool fence_poll_report = false;
+  bool resolve_descriptor_reuse = false;
+  VkDescriptorPool resolve_descriptor_pool = VK_NULL_HANDLE;
+  uint64_t resolve_sets_allocated = 0, resolve_sets_rebound = 0, resolve_sets_hit = 0,
+           resolve_sets_fallback = 0;
+  uint64_t fence_poll_report_ns = 0;
+  uint64_t fence_poll_passes = 0, fence_poll_calls = 0, fence_poll_slots = 0, fence_poll_completed = 0;
   SubmissionStreamGuard stream_guard_cache;
   bool stream_guard_enabled = false;
   uint32_t stream_guard_verify_remaining = 0;
@@ -972,7 +1080,8 @@ struct Renderer::Impl {
   bool ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkImageView dest, int32_t sx,
                         int32_t sy, int32_t dx, int32_t dy, uint32_t width, uint32_t height,
                         uint32_t sample_x = 1, uint32_t sample_y = 1, float scale = 1.0f,
-                        uint32_t clamp_mode = 0, VkFormat dest_format = VK_FORMAT_UNDEFINED);
+                        uint32_t clamp_mode = 0, VkFormat dest_format = VK_FORMAT_UNDEFINED,
+                        bool direct_resolve = false);
   // HANDOFF B:112 (p2_native_fragment_copies).
   bool fragment_copies = false;
   VkPipelineLayout copy_fragment_layout = VK_NULL_HANDLE;
@@ -1021,6 +1130,8 @@ struct Renderer::Impl {
     bound_texture_sets[0] = bound_texture_sets[1] = VK_NULL_HANDLE;
     for (float& f : bound_blend_constants) f = NAN;
     for (uint32_t& v : bound_stencil) v = ~0u;
+    bound_setup_generation = 0;
+    bound_pass_extent = {0, 0};
   }
   bool shadow_stagger_broken = false;
   bool shadow_rt_known = false;
@@ -1049,6 +1160,30 @@ struct Renderer::Impl {
   uint64_t reflection_resolved_frame = 0;  // last frame the reflection was resolved
   uint64_t work_prepass_skipped = 0, work_reflection_skipped = 0;
   uint64_t prepass_at_report = 0, reflection_at_report = 0;
+  bool shadow_square_detect = false;
+  bool skip_depth_prepass_float = false;
+  bool skip_shadow_drain = true;
+  uint64_t work_float_prepass_skipped = 0;
+  // Resolve dedup: a color resolve identical to one earlier this frame whose
+  // source has had no draw/clear since (draw_gen unchanged) is redundant.
+  bool resolve_dedup = false;
+  bool resolve_dedup_apply = false;
+  uint64_t work_resolve_dedup_candidates = 0, work_resolve_dedup_skipped = 0;
+  uint64_t resolve_dedup_candidates_at_report = 0, resolve_dedup_skipped_at_report = 0;
+  uint64_t resolve_dedup_frame = 0;
+  // key = hash(source,dest,rect,dest format/exp/endian/swap/sample).
+  // value = source draw_gen + dest_base; a new resolve to a dest invalidates the
+  // prior entries for that dest (its content was overwritten).
+  struct ResolveDedupVal {
+    uint64_t draw_gen = 0;
+    uint32_t dest_base = 0;
+  };
+  std::unordered_map<uint64_t, ResolveDedupVal> resolve_dedup_map;
+  struct ShadowClearedEntry {
+    VkImageView view = VK_NULL_HANDLE;
+    size_t sized_count = 0;
+  };
+  FlatMap64<ShadowClearedEntry> shadow_cleared_dests;
   bool ReflectionSkipFrame() const {
     return reflection_half_rate && reflection_color_known && (frame & 1) &&
            reflection_resolved_frame + 1 == frame;
@@ -1189,7 +1324,7 @@ struct Renderer::Impl {
   VkExtent2D pass_extent = {};
 
   // Pipelines.
-  std::unordered_map<uint64_t, VkPipeline> pipelines;
+  FlatMap64<VkPipeline> pipelines;
   std::unordered_map<uint32_t, VkShaderModule> geometry_shaders;
   // Tessellation (native_tessellation.h): helper shader modules by variant, and the
   // vertex shaders of tessellated draws already reported in the log.
@@ -1309,7 +1444,7 @@ struct Renderer::Impl {
   // combinations of textures and samplers every frame, and allocating and
   // writing a set per draw (then freeing them one by one on pool reset) was
   // an eighth of the renderer's time.
-  std::unordered_map<uint64_t, VkDescriptorSet> texture_set_cache;
+  FlatMap64<VkDescriptorSet> texture_set_cache;
   std::vector<VkDescriptorPool> set_pools;
   size_t set_pool_used = 0;
   struct RetiredPools {
@@ -1406,9 +1541,20 @@ struct Renderer::Impl {
           return known.detector.Check(data, bytes, frame, address >> 4, vertex_hash_bytes);
         // Settled small ranges (run63: ~1000 index and ~1000 small vertex ranges per frame, 5 MB, mostly
         // static props): exact, but only every Nth frame, staggered by address.
-        if (settled_every > 1 && bytes >= settled_min_bytes && known.detector.unchanged() >= settled_frames &&
+        uint32_t eff_every = settled_every;
+        uint32_t eff_frames = settled_frames;
+        if (settled_immutable_enabled && known.detector.changes() == 0) {
+          if (known.detector.unchanged() >= 48) {
+            eff_every = std::max(eff_every, 64u);
+            eff_frames = 48;
+          } else if (known.detector.unchanged() >= 16) {
+            eff_every = std::max(eff_every, 16u);
+            eff_frames = 16;
+          }
+        }
+        if (eff_every > 1 && bytes >= settled_min_bytes && known.detector.unchanged() >= eff_frames &&
             known.detector.changes() == 0 &&
-            (frame + (address >> 8)) % settled_every != 0) {
+            (frame + (address >> 8)) % eff_every != 0) {
           ++settled_skips;
           return known.detector.last_hash();
         }
@@ -1456,6 +1602,7 @@ struct Renderer::Impl {
   uint32_t sampled_min_bytes = 16384;
   uint32_t settled_every = 4, settled_frames = 300, settled_min_bytes = 1024;
   uint64_t settled_skips = 0, vertex_hash_prunes = 0;
+  bool settled_immutable_enabled = false;
   uint64_t skin_page_ranges = 0, skin_page_exact = 0, skin_page_unique = 0;
   bool skin_unique = true;
   // PERF pass 46: one vkCmdBindDescriptorSets per contiguous run of changed sets (record thread only).
@@ -1741,6 +1888,53 @@ struct Renderer::Impl {
   uint64_t tbk_seed = 0, tbk_key = 0;
   uint32_t tbk_mask = 0;
   uint64_t tbk_hits = 0, tbk_misses = 0, tbk_verified = 0, tbk_mismatches = 0;
+  struct TbFrontEntry {
+    uint64_t seed = 0;
+    uint32_t mask = 0;
+    uint32_t count = 0;
+    uint64_t key = 0;
+    uint64_t gens[8] = {};
+    bool valid = false;
+  };
+  TbFrontEntry tb_front[256] = {};
+  bool tb_front_enabled = false;
+  uint32_t tb_front_verify_left = 0;
+  bool fetch_cross_sub_enabled = false;
+  uint32_t fetch_cross_sub_verify_left = 0;
+  bool shader_head_cmp_enabled = false;
+  bool shader_trust_enabled = false;
+  uint32_t shader_trust_verify_left = 0;
+  struct IndexFrontEntry {
+    uint64_t frame = UINT64_MAX;
+    uint32_t dma_base = 0;
+    uint32_t bytes = 0;
+    uint64_t flags = 0;
+    uint64_t stream_pos = UINT64_MAX;
+  };
+  IndexFrontEntry index_front[256] = {};
+  bool index_front_enabled = false;
+  uint32_t index_front_verify_left = 0;
+  struct VertexFrontEntry {
+    uint64_t key = 0;
+    uint64_t frame = UINT64_MAX;
+    uint64_t pos = UINT64_MAX;
+    uint32_t gen = 0;
+  };
+  static constexpr uint32_t kVertexFrontSize = 1024;
+  VertexFrontEntry vertex_front[kVertexFrontSize] = {};
+  uint32_t vertex_front_gen = 1;
+  bool vertex_front_enabled = false;
+  uint32_t vertex_front_verify_left = 0;
+  void InvalidateVertexFront() {
+    if (++vertex_front_gen == 0) {
+      for (auto& e : vertex_front) e = VertexFrontEntry{};
+      vertex_front_gen = 1;
+    }
+  }
+  bool fast_state_diff = false;
+  uint64_t bound_setup_generation = 0;
+  VkExtent2D bound_pass_extent = {0, 0};
+  bool skip_redundant_resolve_barrier = false;
   static bool RingHashMemoOn() {
     const uint32_t mode = REXCVAR_GET(p2_ring_hash_memo);
     if (mode == 2) {
@@ -1760,12 +1954,15 @@ struct Renderer::Impl {
   // buffer addresses pointing into the stream.
   std::array<uint32_t, 6 * 32> fetch_words = {};
   std::array<uint64_t, 96> fetch_resolved_frame = {};
+  std::array<uint64_t, 96> fetch_resolved_stream_pos = {};
+  std::array<uint64_t, 96> fetch_resolved_submission = {};
   uint64_t fetch_words_frame = 0;
   uint64_t fetch_words_submission = 0;
   uint32_t last_fetch_words[6 * 32] = {};
-  // PERF pass 47: false only while fetch_words is known equal to last_fetch_words (every write that changes a
-  // word sets it), so the 768-byte comparison per draw runs only after a change.
-  bool fetch_words_changed = true;
+  // PERF pass 47 / Pass 104: bits set for every slot touched since the last accepted snapshot.
+  uint32_t fetch_snapshot_dirty = UINT32_MAX;
+  bool sparse_fetch_snapshot = false;
+  uint32_t fetch_snapshot_verify_left = 0;
 
   uint32_t bound_offsets[SpirvShaderTranslator::kConstantBufferCount] = {};
   bool bound_offsets_valid = false;
@@ -2019,6 +2216,8 @@ struct Renderer::Impl {
                                      ClearCommand, ComputeCommand>;
   uint32_t record_pass_mode = 0;
   bool record_passes = false;
+  bool queue_render_scopes = false;
+  bool queue_color_resolves = false;
   std::chrono::steady_clock::time_point record_ab_start{};
   uint64_t queued_clears = 0, queued_copies = 0;
 
@@ -2059,7 +2258,17 @@ struct Renderer::Impl {
   void Execute(const ComputeCommand& copy);
   template<class Command>
   void RecordPassCommand(const Command& command) {
-    if (record_passes) {
+    constexpr bool is_render_scope =
+        std::is_same_v<Command, BeginCommand> || std::is_same_v<Command, EndCommand> ||
+        std::is_same_v<Command, ClearCommand>;
+    constexpr bool is_barrier = std::is_same_v<Command, BarrierCommand>;
+    constexpr bool is_compute = std::is_same_v<Command, ComputeCommand>;
+    // Keep producer/consumer command order. Direct access via cmd() and
+    // submission/end-of-buffer still drain the FIFO before touching Vulkan.
+    const bool queue_with_draws = (is_render_scope && queue_render_scopes) ||
+                                  (is_barrier && queue_color_resolves);
+    if (record_passes || (is_compute && queue_color_resolves) ||
+        (queue_with_draws && record_work.Pending())) {
       if (!record_work.Push(command)) REX_FATAL("Native pass recorder closed before submission");
     } else {
       DrainRecorder();
@@ -2467,19 +2676,82 @@ struct Renderer::Impl {
   p2::gpuwait::Scope gpu_wait_scope(p2::gpuwait::SlotWait);
     if (s.pending) {
       uint64_t start = NowNs();
-      dfn().vkWaitForFences(vk, 1, &s.fence, VK_TRUE, UINT64_MAX);
+      if (dfn().vkWaitForFences(vk, 1, &s.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        s.resolve_sets.Disable();
+      }
       frame_fence_wait_ns += NowNs() - start;
       Completed(s);
     }
   }
 
   void PollCompleted() {
-    for (Submission& s : submissions) {
-      if (s.pending && dfn().vkGetFenceStatus(vk, s.fence) == VK_SUCCESS) {
-        Completed(s);
+    uint32_t calls = 0, pending = 0, completed = 0;
+    auto probe = [&](Submission& s) {
+      ++calls;
+      return dfn().vkGetFenceStatus(vk, s.fence);
+    };
+    std::optional<size_t> prefix;
+    std::array<Submission*, kSubmissionSlots> ordered;
+    if (ordered_fence_poll) {
+      // The next slot is the oldest possible live submission. Slot reuse
+      // waits for its previous submission before beginning a new one.
+      size_t slot = (submission_number + 1) % kSubmissionSlots;
+      for (size_t i = 0; i < kSubmissionSlots; ++i) {
+        Submission& s = submissions[slot];
+        if (s.pending) ordered[pending++] = &s;
+        slot = (slot + 1) % kSubmissionSlots;
+      }
+      prefix = CompletedFencePrefix(pending, [&](size_t i) {
+        const VkResult status = probe(*ordered[i]);
+        if (status == VK_SUCCESS) return FencePollStatus::Complete;
+        return status == VK_NOT_READY ? FencePollStatus::Pending : FencePollStatus::Error;
+      });
+    }
+    if (prefix) {
+      completed = uint32_t(*prefix);
+      if (completed != 0) {
+        const uint64_t last_complete = ordered[completed - 1]->number;
+        // Preserve the original slot order for query and profiling callbacks.
+        for (Submission& s : submissions) {
+          if (s.pending && s.number <= last_complete) Completed(s);
+        }
+      }
+    } else {
+      pending = 0;
+      for (Submission& s : submissions) {
+        if (!s.pending) continue;
+        ++pending;
+        if (probe(s) == VK_SUCCESS) {
+          Completed(s);
+          ++completed;
+        }
       }
     }
     UpdateCompletedFrame();
+    if (fence_poll_report) {
+      ++fence_poll_passes;
+      fence_poll_slots += pending;
+      fence_poll_calls += calls;
+      fence_poll_completed += completed;
+    }
+  }
+
+  void ReportFencePoll() {
+    if (!fence_poll_report) return;
+    const uint64_t now = NowNs();
+    if (fence_poll_report_ns == 0) fence_poll_report_ns = now;
+    if (now - fence_poll_report_ns < 10000000000ull) return;
+    REXLOG_WARN("[p2-fence-poll] ordered={} polls={} pending={} calls={} completed={}",
+                ordered_fence_poll, fence_poll_passes, fence_poll_slots,
+                fence_poll_calls, fence_poll_completed);
+    if (resolve_descriptor_reuse) {
+      REXLOG_WARN("[p2-resolve-sets] allocated={} rebound={} hits={} fallback={}",
+                  resolve_sets_allocated, resolve_sets_rebound, resolve_sets_hit,
+                  resolve_sets_fallback);
+      resolve_sets_allocated = resolve_sets_rebound = resolve_sets_hit = resolve_sets_fallback = 0;
+    }
+    fence_poll_report_ns = now;
+    fence_poll_passes = fence_poll_slots = fence_poll_calls = fence_poll_completed = 0;
   }
 
   void BeginRecording() {
@@ -2489,9 +2761,15 @@ struct Renderer::Impl {
     ++submission_number;
     Submission& s = current();
     WaitSubmission(s);
-    dfn().vkResetFences(vk, 1, &s.fence);
-    dfn().vkResetCommandPool(vk, s.pool, 0);
-    dfn().vkResetCommandPool(vk, s.main_pool, 0);
+    const VkResult fence_reset = dfn().vkResetFences(vk, 1, &s.fence);
+    const VkResult setup_reset = dfn().vkResetCommandPool(vk, s.pool, 0);
+    const VkResult main_reset = dfn().vkResetCommandPool(vk, s.main_pool, 0);
+    if (resolve_descriptor_reuse) {
+      if (fence_reset == VK_SUCCESS && setup_reset == VK_SUCCESS && main_reset == VK_SUCCESS) {
+        s.resolve_sets.Rewind();
+      }
+      else s.resolve_sets.Disable();
+    }
     for (VkDescriptorPool pool : s.descriptor_pools) {
       dfn().vkResetDescriptorPool(vk, pool, 0);
     }
@@ -2549,6 +2827,8 @@ struct Renderer::Impl {
     bound_index_valid = false;
     for (float& f : bound_blend_constants) f = NAN;
     for (uint32_t& v : bound_stencil) v = ~0u;
+    bound_setup_generation = 0;
+    bound_pass_extent = {0, 0};
   }
 
   void Submit() {
@@ -2593,6 +2873,10 @@ struct Renderer::Impl {
       auto queue = p2::gpuwait::Measure(p2::gpuwait::QueueLock,[&]{return device->AcquireQueue(device->queue_family_graphics_compute(), 0);});
       const VkResult result = p2::gpuwait::Measure(p2::gpuwait::QueueSubmit,[&]{return dfn().vkQueueSubmit(queue.queue(), 1, &submit, s.fence);});
       if (result != VK_SUCCESS) {
+        // A failed submission has no queue-order guarantee. Keep the
+        // original individual poll for this renderer instance.
+        ordered_fence_poll = false;
+        s.resolve_sets.Disable();
         static uint64_t submit_failures = 0;  // ring thread only
         const uint64_t n = ++submit_failures;
         if (n <= 8 || (n & 4095) == 0)
@@ -2778,6 +3062,67 @@ struct Renderer::Impl {
   }
 
   // --- Shaders, layouts and pipelines ----------------------------------------------
+
+  VkDescriptorSet AllocateResolveDescriptor() {
+    if (!resolve_descriptor_pool) {
+      constexpr uint32_t capacity = kSubmissionSlots * kResolveSetsPerSlot;
+      const VkDescriptorPoolSize sizes[] = {
+          {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacity},
+          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, capacity},
+      };
+      VkDescriptorPoolCreateInfo info = {};
+      info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+      info.maxSets = capacity;
+      info.poolSizeCount = 2;
+      info.pPoolSizes = sizes;
+      VkDescriptorPool pool = VK_NULL_HANDLE;
+      if (dfn().vkCreateDescriptorPool(vk, &info, nullptr, &pool) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+      }
+      resolve_descriptor_pool = pool;
+    }
+    VkDescriptorSetAllocateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    info.descriptorPool = resolve_descriptor_pool;
+    info.descriptorSetCount = 1;
+    info.pSetLayouts = &depth_copy_set_layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    return dfn().vkAllocateDescriptorSets(vk, &info, &set) == VK_SUCCESS ? set : VK_NULL_HANDLE;
+  }
+
+  VkDescriptorSet ResolveCopySet(VkImageView source, VkImageView destination, bool direct_resolve) {
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (direct_resolve && resolve_descriptor_reuse) {
+      // Only the ring thread's direct resolves use this pool. Within one
+      // submission, sets already referenced by commands remain immutable.
+      const auto result = current().resolve_sets.Acquire(
+          source, destination, [this] { return AllocateResolveDescriptor(); });
+      set = result.set;
+      switch (result.usage) {
+        case ResolveSets::Usage::Hit: ++resolve_sets_hit; return set;
+        case ResolveSets::Usage::Allocated: ++resolve_sets_allocated; break;
+        case ResolveSets::Usage::Rebound: ++resolve_sets_rebound; break;
+        case ResolveSets::Usage::Fallback: ++resolve_sets_fallback; break;
+      }
+    }
+    if (!set) set = AllocateSet(depth_copy_set_layout);
+    if (!set) return VK_NULL_HANDLE;
+    const VkDescriptorImageInfo images[2] = {
+        {VK_NULL_HANDLE, source, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, destination, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet writes[2] = {};
+    for (uint32_t i = 0; i < 2; ++i) {
+      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[i].dstSet = set;
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      writes[i].pImageInfo = &images[i];
+    }
+    dfn().vkUpdateDescriptorSets(vk, 2, writes, 0, nullptr);
+    return set;
+  }
 
   VkDescriptorSetLayout GetTextureSetLayout(bool vertex, uint32_t textures, uint32_t samplers);
   const PipelineLayout* GetPipelineLayout(uint32_t tex_vs, uint32_t samp_vs, uint32_t tex_ps,
@@ -3076,6 +3421,9 @@ bool Renderer::Impl::Initialize() {
     return false;
   }
   specialize_signs = REXCVAR_GET(gpu_specialize_texture_signs);
+  ordered_fence_poll = REXCVAR_GET(p2_native_ordered_fence_poll);
+  fence_poll_report = REXCVAR_GET(p2_native_fence_poll_report);
+  resolve_descriptor_reuse = REXCVAR_GET(p2_native_resolve_descriptor_reuse);
   exact_vertex_check = REXCVAR_GET(p2_native_exact_vertex_check);
   pipeline_hash_memo = REXCVAR_GET(p2_pipeline_hash_memo);
   REXLOG_INFO("[native] pipeline-key hash memo={}", pipeline_hash_memo);
@@ -3090,6 +3438,10 @@ bool Renderer::Impl::Initialize() {
   merge_set_binds = REXCVAR_GET(p2_native_merge_set_binds);
   merge_stencil_faces = REXCVAR_GET(p2_native_merge_stencil_faces);
   setup_pointer_cache = REXCVAR_GET(p2_native_setup_pointer_cache);
+  sparse_fetch_snapshot = REXCVAR_GET(p1_fetch_snapshot_sparse);
+  fetch_snapshot_verify_left = sparse_fetch_snapshot ? REXCVAR_GET(p1_fetch_snapshot_verify) : 0;
+  REXLOG_WARN("[native] fetch snapshot sparse={} verify={}", sparse_fetch_snapshot,
+              fetch_snapshot_verify_left);
   lookup_front = REXCVAR_GET(p2_native_lookup_front);
   lookup_front_verify_left = REXCVAR_GET(p2_native_lookup_front_verify);
   REXLOG_WARN("[native] PERF75 lookup front={} verify={}", lookup_front, lookup_front_verify_left);
@@ -3363,11 +3715,60 @@ bool Renderer::Impl::Initialize() {
   }
   pipeline_thread = std::thread([this]() { PipelineThread(); });
   if (REXCVAR_GET(p2_native_record_thread)) {
+    record_work.SetSpinEnabled(REXCVAR_GET(p2_native_record_queue_spin));
+    record_work.SetDrainSpinUs(REXCVAR_GET(p2_native_record_drain_spin_us));
     record_thread = std::thread([this]() { RecordThread(); });
     record_threaded = true;
     record_pass_mode = REXCVAR_GET(p2_native_record_passes);
     record_passes = record_pass_mode == 1;
+    queue_color_resolves = REXCVAR_GET(p1_native_queue_color_resolves);
+    queue_render_scopes = REXCVAR_GET(p1_native_queue_render_scopes);
+    REXLOG_WARN("[native] queue cached color resolves={} render scopes={}", queue_color_resolves,
+                queue_render_scopes);
   }
+  g_p2_immutable_trust = REXCVAR_GET(p2_texture_immutable_trust);
+  fast_state_diff = REXCVAR_GET(p2_native_fast_state_diff);
+  bound_setup_generation = 0;
+  bound_pass_extent = {0, 0};
+  tb_front_enabled = REXCVAR_GET(p2_native_tb_front_cache);
+  tb_front_verify_left = tb_front_enabled ? REXCVAR_GET(p2_native_tb_front_verify) : 0;
+  for (auto& e : tb_front) e.valid = false;
+  fetch_cross_sub_enabled = REXCVAR_GET(p2_native_fetch_cross_sub);
+  fetch_cross_sub_verify_left = fetch_cross_sub_enabled ? REXCVAR_GET(p2_native_fetch_cross_sub_verify) : 0;
+  shader_head_cmp_enabled = REXCVAR_GET(p2_native_shader_head_cmp);
+  shader_trust_enabled = REXCVAR_GET(p2_native_shader_trust);
+  shader_trust_verify_left = shader_trust_enabled ? REXCVAR_GET(p2_native_shader_trust_verify) : 0;
+  index_front_enabled = REXCVAR_GET(p2_native_index_front_cache);
+  index_front_verify_left = index_front_enabled ? REXCVAR_GET(p2_native_index_front_verify) : 0;
+  for (auto& ie : index_front) ie = IndexFrontEntry{};
+  vertex_front_enabled = REXCVAR_GET(p2_native_vertex_front_cache);
+  vertex_front_verify_left = vertex_front_enabled ? REXCVAR_GET(p2_native_vertex_front_verify) : 0;
+  for (auto& ve : vertex_front) ve = VertexFrontEntry{};
+  vertex_front_gen = 1;
+  settled_immutable_enabled = REXCVAR_GET(p2_native_settled_immutable);
+  fetch_resolved_stream_pos.fill(UINT64_MAX);
+  fetch_resolved_submission.fill(0);
+  skip_redundant_resolve_barrier = REXCVAR_GET(p2_native_skip_redundant_resolve_barrier);
+  REXLOG_WARN("[native] pass107 opt: immutable_trust={} fast_state_diff={} tb_front={} (verify {}) skip_resolve_bar={} fetch_cross_sub={} (verify {}) shader_head_cmp={}",
+              g_p2_immutable_trust, fast_state_diff, tb_front_enabled, tb_front_verify_left,
+              skip_redundant_resolve_barrier, fetch_cross_sub_enabled, fetch_cross_sub_verify_left,
+              shader_head_cmp_enabled);
+  REXLOG_WARN("[native] pass108 opt: shader_trust={} (verify {}) index_front={} (verify {}) settled_immutable={}",
+              shader_trust_enabled, shader_trust_verify_left, index_front_enabled,
+              index_front_verify_left, settled_immutable_enabled);
+  REXLOG_WARN("[native] pass111 opt: record_queue_spin={} vertex_front={} (verify {})",
+              REXCVAR_GET(p2_native_record_queue_spin), vertex_front_enabled,
+              vertex_front_verify_left);
+  shadow_square_detect = REXCVAR_GET(p2_native_shadow_square_detect);
+  skip_depth_prepass_float = REXCVAR_GET(p2_native_skip_depth_prepass_float);
+  skip_shadow_drain = REXCVAR_GET(p2_native_skip_shadow_drain);
+  REXLOG_WARN("[native] pass112 opt: shadow_square={} skip_prepass_float={} skip_shadow_drain={} drain_spin_us={} record_spin={} index_front={} vertex_front={}",
+              shadow_square_detect, skip_depth_prepass_float, skip_shadow_drain,
+              REXCVAR_GET(p2_native_record_drain_spin_us), REXCVAR_GET(p2_native_record_queue_spin),
+              index_front_enabled, vertex_front_enabled);
+  resolve_dedup = REXCVAR_GET(p2_native_resolve_dedup);
+  resolve_dedup_apply = resolve_dedup && REXCVAR_GET(p2_native_resolve_dedup_apply);
+  REXLOG_WARN("[native] resolve_dedup: count={} apply={}", resolve_dedup, resolve_dedup_apply);
   worker_translator = std::make_unique<SpirvShaderTranslator>(
       SpirvShaderTranslator::Features(device), true, true, false);
   worker_translator->SetTextureSignSpecializationEnabled(specialize_signs);
@@ -3911,7 +4312,7 @@ bool Renderer::Impl::ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkI
                                       int32_t sx, int32_t sy, int32_t dx, int32_t dy,
                                       uint32_t width, uint32_t height, uint32_t sample_x,
                                       uint32_t sample_y, float scale, uint32_t clamp_mode,
-                                      VkFormat dest_format) {
+                                      VkFormat dest_format, bool direct_resolve) {
   if (fragment_copies && dest_format != VK_FORMAT_UNDEFINED && width && height &&
       FragmentColorCopy(c, source, dest, dest_format, sx, sy, dx, dy, width, height, sample_x,
                         sample_y, scale, clamp_mode)) {
@@ -3921,7 +4322,7 @@ bool Renderer::Impl::ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkI
     if (resolve_probe_enabled) ++probe_compute_unavailable;
     return false;
   }
-  VkDescriptorSet set = AllocateSet(depth_copy_set_layout);
+  VkDescriptorSet set = ResolveCopySet(source, dest, direct_resolve);
   if (!set) {
     if (resolve_probe_enabled) ++probe_compute_descriptor_failed;
     return false;
@@ -3931,19 +4332,6 @@ bool Renderer::Impl::ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkI
     ++work_compute_copies;
     work_compute_pixels += uint64_t(width) * height;
   }
-  VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, source, VK_IMAGE_LAYOUT_GENERAL},
-                                     {VK_NULL_HANDLE, dest, VK_IMAGE_LAYOUT_GENERAL}};
-  VkWriteDescriptorSet writes[2] = {};
-  for (uint32_t i = 0; i < 2; ++i) {
-    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[i].dstSet = set;
-    writes[i].dstBinding = i;
-    writes[i].descriptorCount = 1;
-    writes[i].descriptorType =
-        i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    writes[i].pImageInfo = &images[i];
-  }
-  dfn().vkUpdateDescriptorSets(vk, 2, writes, 0, nullptr);
   std::array<int32_t, 10> params = {sx, sy, dx, dy, int32_t(width), int32_t(height),
                         int32_t(sample_x), int32_t(sample_y), 0, int32_t(clamp_mode)};
   std::memcpy(&params[8], &scale, sizeof(scale));
@@ -4082,7 +4470,17 @@ void Renderer::Impl::ProfileReport() {
                         t.ns / 1e6 / frames, double(t.count) / frames, double(t.draws) / frames,
                         double(t.elements) / 1e3 / frames);
   }
-  REXLOG_INFO("{}", line);
+  REXLOG_WARN("{}", line);
+#if defined(__SWITCH__)
+  {
+    char gpath[1024];
+    std::snprintf(gpath, sizeof(gpath), "%sgpu_profile.log", RexSwitchLogDir());
+    if (FILE* gf = std::fopen(gpath, "a")) {
+      std::fprintf(gf, "%s\n", line.c_str());
+      std::fclose(gf);
+    }
+  }
+#endif
   profile_totals.clear();
   profiled_frames = 0;
   profiled_ns = 0;
@@ -4196,6 +4594,8 @@ void Renderer::Impl::Shutdown() {
     record_work.Close();
     record_thread.join();
     record_threaded = false;
+    queue_color_resolves = false;
+    queue_render_scopes = false;
     record_passes = false;
     record_pass_mode = 0;
   }
@@ -4236,6 +4636,10 @@ void Renderer::Impl::Shutdown() {
     WaitSubmission(s);
   }
   vkDeviceWaitIdle(vk);
+  if (resolve_descriptor_pool) {
+    dfn().vkDestroyDescriptorPool(vk, resolve_descriptor_pool, nullptr);
+    resolve_descriptor_pool = VK_NULL_HANDLE;
+  }
   textures.Shutdown();
   for (auto& [key, rt] : render_targets) {
     if (rt->sample_view) dfn().vkDestroyImageView(vk, rt->sample_view, nullptr);
@@ -4293,9 +4697,9 @@ void Renderer::Impl::Shutdown() {
   if (profile_pool) dfn().vkDestroyQueryPool(vk, profile_pool, nullptr);
   if (depth_scratch) dfn().vkDestroyBuffer(vk, depth_scratch, nullptr);
   if (depth_scratch_memory) dfn().vkFreeMemory(vk, depth_scratch_memory, nullptr);
-  for (auto& [key, pipeline] : pipelines) {
+  pipelines.for_each_value([&](VkPipeline pipeline) {
     if (pipeline) dfn().vkDestroyPipeline(vk, pipeline, nullptr);
-  }
+  });
   pipelines.clear();
   for (auto& [key, module] : geometry_shaders) {
     if (module) dfn().vkDestroyShaderModule(vk, module, nullptr);
@@ -4305,9 +4709,9 @@ void Renderer::Impl::Shutdown() {
     dfn().vkDestroyPipelineLayout(vk, layout.layout, nullptr);
   }
   pipeline_layouts.clear();
-  for (auto& [key, layout] : texture_set_layouts) {
+  texture_set_layouts.for_each_value([&](VkDescriptorSetLayout layout) {
     if (layout != layout_empty) dfn().vkDestroyDescriptorSetLayout(vk, layout, nullptr);
-  }
+  });
   texture_set_layouts.clear();
   shaders.clear();
   prewarmed_shaders.clear();
@@ -4355,9 +4759,8 @@ VkDescriptorSetLayout Renderer::Impl::GetTextureSetLayout(bool vertex, uint32_t 
     return layout_empty;
   }
   uint64_t key = (uint64_t(vertex) << 40) | (uint64_t(texture_count) << 20) | sampler_count;
-  auto it = texture_set_layouts.find(key);
-  if (it != texture_set_layouts.end()) {
-    return it->second;
+  if (auto* it = texture_set_layouts.find(key)) {
+    return *it;
   }
   std::vector<VkDescriptorSetLayoutBinding> bindings;
   VkShaderStageFlags stages =
@@ -4378,7 +4781,7 @@ VkDescriptorSetLayout Renderer::Impl::GetTextureSetLayout(bool vertex, uint32_t 
   if (dfn().vkCreateDescriptorSetLayout(vk, &info, nullptr, &layout) != VK_SUCCESS) {
     return VK_NULL_HANDLE;
   }
-  texture_set_layouts.emplace(key, layout);
+  texture_set_layouts[key] = layout;
   return layout;
 }
 
@@ -4523,9 +4926,8 @@ VkPipeline Renderer::Impl::GetPipeline(const PipelineKey& key,
       ++pipeline_hash_memo_misses;
     }
   }
-  auto it = pipelines.find(hash);
-  if (it != pipelines.end()) {
-    return it->second;
+  if (auto* it = pipelines.find(hash)) {
+    return *it;
   }
   if (pending_pipelines.count(hash)) {
     *pending_out = true;
@@ -4562,7 +4964,7 @@ VkPipeline Renderer::Impl::GetPipeline(const PipelineKey& key,
     job.tess_control = GetTessellationModule(true, type, mode);
     job.patch_points = key.tessellation >> 16;
     if (!job.tess_vertex || !job.tess_control) {
-      pipelines.emplace(hash, VK_NULL_HANDLE);
+      pipelines[hash] = VK_NULL_HANDLE;
       return VK_NULL_HANDLE;
     }
   }
@@ -4586,7 +4988,7 @@ VkPipeline Renderer::Impl::GetPipeline(const PipelineKey& key,
     last_pipeline_time = std::chrono::steady_clock::now();
     RecordPrewarm(key);
   }
-  pipelines.emplace(hash, pipeline);
+  pipelines[hash] = pipeline;
   return pipeline;
 }
 
@@ -4602,7 +5004,7 @@ void Renderer::Impl::DrainCompletedPipelines() {
   }
   for (auto& [hash, pipeline] : done) {
     pending_pipelines.erase(hash);
-    if (!pipelines.emplace(hash, pipeline).second) {
+    if (!pipelines.emplace_if_absent(hash, pipeline)) {
       if (pipeline) dfn().vkDestroyPipeline(vk, pipeline, nullptr);
       continue;
     }
@@ -5248,6 +5650,7 @@ void Renderer::Impl::AliasDepthClearToColor(xenos::MsaaSamples msaa_samples) {
     const int32_t x1 = std::min(int32_t(color_rt->width), int32_t(std::floor(maxx + 0.5f)) * int32_t(sx));
     const int32_t y1 = std::min(int32_t(color_rt->height), int32_t(std::floor(maxy + 0.5f)) * int32_t(sy));
     if (x1 <= x0 || y1 <= y0) continue;
+    if (resolve_dedup) ++color_rt->draw_gen;
     VkClearAttachment attachment = {};
     attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     attachment.colorAttachment = 0;
@@ -5716,7 +6119,7 @@ void Renderer::Impl::DrainPrewarmed() {
   }
   for (auto& [hash, pipeline] : done) {
     if (!pipeline) continue;
-    if (pipelines.emplace(hash, pipeline).second) {
+    if (pipelines.emplace_if_absent(hash, pipeline)) {
       ++stats().prewarm_pipelines;
     } else {
       // The ring made this one itself meanwhile.
@@ -7365,6 +7768,21 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   if (st.skip_reason != UINT32_MAX) {
     return skip(st.skip_reason);
   }
+  if (st.targets.depth) {
+    if (st.targets.color[0] || st.targets.color[1] || st.targets.color[2] || st.targets.color[3]) {
+      st.targets.depth->ever_paired_with_color = true;
+      if (st.depth_control.z_enable && !st.depth_control.z_write_enable &&
+          (st.depth_control.zfunc == xenos::CompareFunction::kEqual ||
+           st.depth_control.zfunc == xenos::CompareFunction::kNotEqual)) {
+        if (!st.targets.depth->depth_rt_needs_prepass) {
+          st.targets.depth->depth_rt_needs_prepass = true;
+          REXLOG_WARN(
+              "[native] float depth prepass skip disarmed for depth target t{}p{}: color pass uses EQUAL/NOTEQUAL without Z-write",
+              st.targets.depth->key.base_tiles, st.targets.depth->key.pitch);
+        }
+      }
+    }
+  }
   if (shadow_stagger && !st.targets.color[0] && IsShadowTarget(st.targets.depth) &&
       ShadowCascadeSkipped(shadow_cascade)) {
     ++work_shadow_skipped_draws;
@@ -7376,6 +7794,10 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     // A far cascade's casters (its clear, an ALWAYS draw, still runs: the map stays empty).
     ++work_shadow_skipped_draws;
     return;
+  }
+  if (!st.targets.color[0] && st.targets.depth &&
+      st.depth_control.zfunc != xenos::CompareFunction::kAlways) {
+    st.targets.depth->shadow_casters_since_resolve = true;
   }
   if (!skip_ps.empty() && st.active_ps && skip_ps.count(st.active_ps->ucode_data_hash())) {
     return;
@@ -7400,16 +7822,31 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       }
     }
   }
-  if (skip_depth_prepass && !occlusion.open_count() && !st.targets.color[0] && !st.targets.color[1] && !st.targets.color[2] &&
+  if (!occlusion.open_count() && !st.targets.color[0] && !st.targets.color[1] && !st.targets.color[2] &&
       !st.targets.color[3] && st.targets.depth && !IsShadowTarget(st.targets.depth) &&
-      st.targets.depth->key.format == uint32_t(xenos::DepthRenderTargetFormat::kD24S8) &&
       !st.depth_control.stencil_enable) {
+    const uint32_t dfmt = st.targets.depth->key.format;
     const auto func = st.depth_control.zfunc;
     const bool writes_depth = st.depth_control.z_enable && st.depth_control.z_write_enable;
-    if (!writes_depth ||
-        func == xenos::CompareFunction::kLess || func == xenos::CompareFunction::kLessEqual) {
-      ++work_prepass_skipped;
-      return;
+    if (skip_depth_prepass && dfmt == uint32_t(xenos::DepthRenderTargetFormat::kD24S8)) {
+      if (!writes_depth ||
+          func == xenos::CompareFunction::kLess || func == xenos::CompareFunction::kLessEqual) {
+        ++work_prepass_skipped;
+        return;
+      }
+    } else if (skip_depth_prepass_float &&
+               dfmt == uint32_t(xenos::DepthRenderTargetFormat::kD24FS8) &&
+               st.targets.depth->ever_paired_with_color &&
+               !st.targets.depth->depth_rt_needs_prepass) {
+      if (!writes_depth ||
+          func == xenos::CompareFunction::kLess || func == xenos::CompareFunction::kLessEqual ||
+          func == xenos::CompareFunction::kGreater || func == xenos::CompareFunction::kGreaterEqual) {
+        ++work_float_prepass_skipped;
+        if (work_float_prepass_skipped == 256) {
+          REXLOG_WARN("[native] float depth prepass skip active (256 draws skipped on paired scene depth)");
+        }
+        return;
+      }
     }
   }
   if (edge_blur_off && (shader_role_cache_enabled ? (st.active_ps_roles & kEdgeBlurRole) != 0
@@ -7421,6 +7858,13 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   VulkanShader* ps = st.ps;
   const PassTargets& targets = st.targets;
   const PipelineLayout* layout = st.layout;
+
+  // Resolve dedup: this draw writes its color targets, so their content changes.
+  if (resolve_dedup) {
+    for (RenderTarget* rt : targets.color)
+      if (rt) ++rt->draw_gen;
+    if (targets.depth) ++targets.depth->draw_gen;
+  }
 
   PhaseAdd(0);
   // Indices.
@@ -7527,19 +7971,60 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     // copy while the guest data is the same (checked once per frame).
     bool reused = false;
     VertexRangeKey index_key = {};
+    uint32_t if_bytes = 0;
+    uint64_t if_flags = 0;
+    uint32_t if_slot = 0;
+    bool if_candidate = false;
     if (dma_base && !convert_fan && !convert_loop) {
       uint32_t bytes = guest_count * (index32 ? 4 : 2);
-      VertexHash& known = vertex_hashes[(uint64_t(dma_base) << 32) | bytes];
-      RangeHash(known, guest_indices, bytes, dma_base, true);
-      // The conversion also depends on the byte order and the reset index.
-      index_key = {dma_base, bytes | 0x80000000u,
-                   known.hash ^ (uint64_t(index_endian) << 60) ^
-                       (reset_enabled ? (uint64_t(reset_index) << 8) | 1 : 0), known.epoch, known.frame_local};
-      uint64_t found = FindRange(index_key);
-      if (found != UINT64_MAX && stream_head - found < kStreamSize / 2) {
-        index_offset = VkDeviceSize(found % kStreamSize);
-        current().stream_oldest = std::min(current().stream_oldest, found);
+      if_bytes = bytes;
+      if_flags = (uint64_t(index_endian) << 60) |
+                 (reset_enabled ? (uint64_t(reset_index) << 8) | 1ull : 0ull) |
+                 (index32 ? 2ull : 0ull);
+      if_slot = uint32_t(((uint64_t(dma_base) * 0x9E3779B97F4A7C15ull) ^
+                          (uint64_t(bytes) * 0xBF58476D1CE4E5B9ull) ^ if_flags) >> 56) & 255u;
+      if_candidate = index_front_enabled;
+      bool if_hit = false;
+      uint64_t if_pos = UINT64_MAX;
+      if (if_candidate) {
+        const IndexFrontEntry& ie = index_front[if_slot];
+        if (ie.frame == frame && ie.dma_base == dma_base && ie.bytes == bytes &&
+            ie.flags == if_flags && ie.stream_pos != UINT64_MAX &&
+            stream_head - ie.stream_pos < kStreamSize / 2) {
+          if_hit = true;
+          if_pos = ie.stream_pos;
+        }
+      }
+      if (if_hit && index_front_verify_left == 0) {
+        index_offset = VkDeviceSize(if_pos % kStreamSize);
+        current().stream_oldest = std::min(current().stream_oldest, if_pos);
         reused = true;
+      } else {
+        VertexHash& known = vertex_hashes[(uint64_t(dma_base) << 32) | bytes];
+        RangeHash(known, guest_indices, bytes, dma_base, true);
+        // The conversion also depends on the byte order and the reset index.
+        index_key = {dma_base, bytes | 0x80000000u,
+                     known.hash ^ (uint64_t(index_endian) << 60) ^
+                         (reset_enabled ? (uint64_t(reset_index) << 8) | 1 : 0), known.epoch, known.frame_local};
+        uint64_t found = FindRange(index_key);
+        if (if_hit && index_front_verify_left > 0) {
+          if (found != if_pos) {
+            REXLOG_WARN("[native] index front cache MISMATCH addr={:08X} bytes={}; disabled", dma_base, bytes);
+            index_front_enabled = false;
+            index_front_verify_left = 0;
+            if_candidate = false;
+          } else if (--index_front_verify_left == 0) {
+            REXLOG_WARN("[native] index front cache verified");
+          }
+        }
+        if (found != UINT64_MAX && stream_head - found < kStreamSize / 2) {
+          index_offset = VkDeviceSize(found % kStreamSize);
+          current().stream_oldest = std::min(current().stream_oldest, found);
+          reused = true;
+          if (if_candidate) {
+            index_front[if_slot] = {frame, dma_base, bytes, if_flags, found};
+          }
+        }
       }
     }
     if (!reused) {
@@ -7548,9 +8033,14 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
         return skip(9);
       }
       if (index_key.address) {
-        AddRange(index_key, stream_head - VkDeviceSize(draw_count) * index_size);
+        const uint64_t idx_pos = stream_head - VkDeviceSize(draw_count) * index_size;
+        AddRange(index_key, idx_pos);
+        if (if_candidate) {
+          index_front[if_slot] = {frame, dma_base, if_bytes, if_flags, idx_pos};
+        }
       }
       uint32_t host_reset = index_size == 4 ? 0xFFFFFFFFu : 0xFFFFu;
+      const bool identity_reset = !reset_enabled || reset_index == host_reset;
       auto put = [&](uint32_t i, uint32_t v) {
         if (reset_enabled && v == reset_index) {
           v = host_reset;
@@ -7572,11 +8062,11 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       } else if (convert_loop) {
         for (uint32_t i = 0; i < guest_count; ++i) put(i, read_index(i));
         put(guest_count, read_index(0));
-      } else if (!reset_enabled && index_endian == xenos::Endian::kNone) {
+      } else if (identity_reset && index_endian == xenos::Endian::kNone) {
         std::memcpy(out, guest_indices, size_t(draw_count) * index_size);
-      } else if (!reset_enabled && index_size == 2 && index_endian == xenos::Endian::k8in16) {
+      } else if (identity_reset && index_size == 2 && index_endian == xenos::Endian::k8in16) {
         rex::memory::copy_and_swap_16_unaligned(out, guest_indices, draw_count);
-      } else if (!reset_enabled && index_size == 4 && index_endian == xenos::Endian::k8in32) {
+      } else if (identity_reset && index_size == 4 && index_endian == xenos::Endian::k8in32) {
         rex::memory::copy_and_swap_32_unaligned(out, guest_indices, draw_count);
       } else {
         for (uint32_t i = 0; i < draw_count; ++i) put(i, read_index(i));
@@ -7591,27 +8081,37 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   const Shader::ConstantRegisterMap& vs_constants = vs->constant_register_map();
   if (fetch_words_frame != frame || fetch_words_submission != submission_number) {
     // New frame: vertex data is checked for changes again. New submission:
-    // copies in older submissions may be reused, but the bookkeeping is
-    // simpler starting over.
-    fetch_resolved_frame.fill(0);
+    // keep frame-resolved stream positions when fetch_cross_sub_enabled is active.
+    if (fetch_words_frame != frame || !fetch_cross_sub_enabled) {
+      fetch_resolved_frame.fill(0);
+      fetch_resolved_stream_pos.fill(UINT64_MAX);
+      fetch_resolved_submission.fill(0);
+    }
     fetch_words_frame = frame;
     fetch_words_submission = submission_number;
   }
   uint32_t dirty_slots = owner->vertex_fetch_dirty_;
   owner->vertex_fetch_dirty_ = 0;
   if (dirty_slots) {
-    for (uint32_t i = 0; i < 96; ++i) {
-      if (dirty_slots & (1u << (i / 3))) fetch_resolved_frame[i] = 0;
-    }
     // Texture words are copied as they are; vertex words get rewritten below.
-    for (uint32_t slot = 0; slot < 32; ++slot) {
-      if (dirty_slots & (1u << slot)) {
-        std::memcpy(&fetch_words[slot * 6],
-                    &r[rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6],
-                    6 * sizeof(uint32_t));
-        fetch_words_changed = true;
-      }
+    uint32_t rem = dirty_slots;
+    uint32_t slot;
+    while (rex::bit_scan_forward(rem, &slot)) {
+      rem &= ~(1u << slot);
+      fetch_resolved_frame[slot * 3 + 0] = 0;
+      fetch_resolved_frame[slot * 3 + 1] = 0;
+      fetch_resolved_frame[slot * 3 + 2] = 0;
+      fetch_resolved_stream_pos[slot * 3 + 0] = UINT64_MAX;
+      fetch_resolved_stream_pos[slot * 3 + 1] = UINT64_MAX;
+      fetch_resolved_stream_pos[slot * 3 + 2] = UINT64_MAX;
+      fetch_resolved_submission[slot * 3 + 0] = 0;
+      fetch_resolved_submission[slot * 3 + 1] = 0;
+      fetch_resolved_submission[slot * 3 + 2] = 0;
+      std::memcpy(&fetch_words[slot * 6],
+                  &r[rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6],
+                  6 * sizeof(uint32_t));
     }
+    fetch_snapshot_dirty |= dirty_slots;
   }
   for (uint32_t word = 0; word < 3; ++word) {
     uint32_t bits = vs_constants.vertex_fetch_bitmap[word];
@@ -7619,10 +8119,30 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     while (rex::bit_scan_forward(bits, &bit)) {
       bits &= ~(1u << bit);
       uint32_t fetch_index = word * 32 + bit;
+      bool verify_cross = false;
+      uint64_t verify_pos = UINT64_MAX;
+      uint32_t verify_dword0 = 0;
       if (fetch_resolved_frame[fetch_index] == frame) {
-        continue;
+        if (fetch_resolved_submission[fetch_index] == submission_number) {
+          continue;
+        }
+        if (fetch_cross_sub_enabled) {
+          const uint64_t cached_pos = fetch_resolved_stream_pos[fetch_index];
+          if (cached_pos != UINT64_MAX && stream_head - cached_pos < kStreamSize / 2) {
+            if (fetch_cross_sub_verify_left == 0) {
+              current().stream_oldest = std::min(current().stream_oldest, cached_pos);
+              fetch_resolved_submission[fetch_index] = submission_number;
+              continue;
+            }
+            verify_cross = true;
+            verify_pos = cached_pos;
+            verify_dword0 = fetch_words[fetch_index * 2];
+          }
+        }
       }
       fetch_resolved_frame[fetch_index] = frame;
+      fetch_resolved_submission[fetch_index] = submission_number;
+      fetch_resolved_stream_pos[fetch_index] = UINT64_MAX;
       uint32_t guest_dword0 =
           r[rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + fetch_index * 2];
       uint32_t dword1 =
@@ -7630,38 +8150,97 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       uint32_t& dword0 = fetch_words[fetch_index * 2];
       const uint32_t dword0_before = dword0;
       dword0 = guest_dword0;
-      if (dword0 != dword0_before) fetch_words_changed = true;
+      if (dword0 != dword0_before) fetch_snapshot_dirty |= 1u << (fetch_index / 3);
       uint32_t address = guest_dword0 & 0x1FFFFFFC;
       uint32_t size = (dword1 >> 2) & 0xFFFFFF;  // in words
       uint32_t bytes = std::min(size * 4, 16u << 20);
       if (!bytes || uint64_t(address) + bytes > 0x20000000u) {
+        if (verify_cross) {
+          REXLOG_WARN("[native] fetch cross-sub MISMATCH fi={} (oob); disabled", fetch_index);
+          fetch_cross_sub_enabled = false;
+          fetch_cross_sub_verify_left = 0;
+        }
         continue;
       }
-      const uint8_t* source = memory->TranslatePhysical<const uint8_t*>(address);
-      VertexHash& known = vertex_hashes[(uint64_t(address) << 32) | bytes];
-      RangeHash(known, source, bytes, address);
-      VertexRangeKey range_key = {address, bytes, known.hash, known.epoch, known.frame_local};
-      uint64_t found = FindRange(range_key);
-      VkDeviceSize range_offset;
-      if (found != UINT64_MAX && stream_head - found < kStreamSize / 2) {
-        range_offset = VkDeviceSize(found % kStreamSize);
-        current().stream_oldest = std::min(current().stream_oldest, found);
+      const uint64_t vkey = (uint64_t(address) << 32) | bytes;
+      const uint32_t vf_slot = uint32_t((vkey * 0x9E3779B97F4A7C15ull) >> 54);
+      const bool vf_active = vertex_front_enabled && !skin_write_log;
+      const VertexFrontEntry& vfe = vertex_front[vf_slot];
+      const bool vf_hit =
+          vf_active && vfe.gen == vertex_front_gen && vfe.frame == frame && vfe.key == vkey &&
+          vfe.pos != UINT64_MAX && stream_head - vfe.pos < kStreamSize / 2;
+      VkDeviceSize range_offset = 0;
+      uint64_t resolved_pos = UINT64_MAX;
+      bool vf_alloc_failed = false;
+      if (vf_hit && vertex_front_verify_left == 0) {
+        resolved_pos = vfe.pos;
+        range_offset = VkDeviceSize(vfe.pos % kStreamSize);
+        current().stream_oldest = std::min(current().stream_oldest, vfe.pos);
       } else {
-        if (skin_gpu) PrepareSkinned(address, bytes);
-        uint8_t* out = Allocate(bytes, 16, range_offset);
-        if (!out) continue;
-        std::memcpy(out, source, bytes);
-        stats().vertex_bytes_copied += bytes;
-        AddRange(range_key, stream_head - bytes);
-        if (skin_gpu && !skin_inside.empty()) PatchSkinned(address, out, range_offset);
+        const uint8_t* source = memory->TranslatePhysical<const uint8_t*>(address);
+        VertexHash& known = vertex_hashes[vkey];
+        RangeHash(known, source, bytes, address);
+        VertexRangeKey range_key = {address, bytes, known.hash, known.epoch, known.frame_local};
+        uint64_t found = FindRange(range_key);
+        if (found != UINT64_MAX && stream_head - found < kStreamSize / 2) {
+          resolved_pos = found;
+          range_offset = VkDeviceSize(found % kStreamSize);
+          current().stream_oldest = std::min(current().stream_oldest, found);
+        } else {
+          if (skin_gpu) PrepareSkinned(address, bytes);
+          uint8_t* out = Allocate(bytes, 16, range_offset);
+          if (!out) {
+            vf_alloc_failed = true;
+          } else {
+            std::memcpy(out, source, bytes);
+            stats().vertex_bytes_copied += bytes;
+            resolved_pos = stream_head - bytes;
+            AddRange(range_key, resolved_pos);
+            if (skin_gpu && !skin_inside.empty()) PatchSkinned(address, out, range_offset);
+          }
+        }
+        if (vf_alloc_failed) {
+          if (verify_cross) {
+            REXLOG_WARN("[native] fetch cross-sub MISMATCH fi={} (alloc); disabled", fetch_index);
+            fetch_cross_sub_enabled = false;
+            fetch_cross_sub_verify_left = 0;
+          }
+          continue;
+        }
+        if (vf_hit && vertex_front_verify_left > 0) {
+          if (resolved_pos != vfe.pos) {
+            REXLOG_WARN("[native] vertex front cache MISMATCH addr={:08X} bytes={}; disabled",
+                        address, bytes);
+            vertex_front_enabled = false;
+            vertex_front_verify_left = 0;
+          } else if (--vertex_front_verify_left == 0) {
+            REXLOG_WARN("[native] vertex front cache verified");
+          }
+        }
+        if (vertex_front_enabled && !skin_write_log) {
+          vertex_front[vf_slot] = {vkey, frame, resolved_pos, vertex_front_gen};
+        }
       }
+      fetch_resolved_stream_pos[fetch_index] = resolved_pos;
       dword0 = (guest_dword0 & 0x3) | uint32_t(range_offset);
-      if (dword0 != dword0_before) fetch_words_changed = true;
+      if (verify_cross) {
+        if (dword0 != verify_dword0 || resolved_pos != verify_pos) {
+          REXLOG_WARN("[native] fetch cross-sub MISMATCH fi={}; disabled", fetch_index);
+          fetch_cross_sub_enabled = false;
+          fetch_cross_sub_verify_left = 0;
+        } else if (--fetch_cross_sub_verify_left == 0) {
+          REXLOG_WARN("[native] fetch cross-sub verified");
+        }
+      }
+      if (dword0 != dword0_before) fetch_snapshot_dirty |= 1u << (fetch_index / 3);
     }
   }
   if (vertex_ranges.size() > 65536) {
     vertex_ranges.clear();
     range_memo.Clear();
+    InvalidateVertexFront();
+    fetch_resolved_stream_pos.fill(UINT64_MAX);
+    for (auto& ie : index_front) ie = IndexFrontEntry{};
   }
   if (vertex_hashes.size() > 65536) {
     // WORKLOG #97: dropping everything every few seconds (run 347: ~1000 new keys per frame from dynamic
@@ -7674,22 +8253,36 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       if (v.frame == UINT64_MAX || v.frame + 16 < now_frame) return false;
       return v.frame + 2 >= now_frame || v.detector.unchanged() > 0 || v.detector.changes() > 0;
     });
-    if (vertex_hashes.size() > 49152) vertex_hashes.clear();
+    if (vertex_hashes.size() > 49152) {
+      vertex_hashes.clear();
+      InvalidateVertexFront();
+    }
     ++vertex_hash_prunes;
   }
   VkDeviceSize fetch_offset;
   if (last_fetch.submission == submission_number &&
-      (!fetch_words_changed ||
-       !std::memcmp(last_fetch_words, fetch_words.data(), sizeof(last_fetch_words)))) {
+      p2::native::FetchSnapshotEqual(last_fetch_words, fetch_words.data(),
+                                     fetch_snapshot_dirty, sparse_fetch_snapshot)) {
     fetch_offset = last_fetch.offset;
-    fetch_words_changed = false;
+    fetch_snapshot_dirty = 0;
   } else {
     uint8_t* fetch_out = Allocate(kFetchConstantsBytes, ubo_alignment, fetch_offset);
     if (!fetch_out) return skip(9);
     std::memcpy(fetch_out, fetch_words.data(), kFetchConstantsBytes);
-    std::memcpy(last_fetch_words, fetch_words.data(), sizeof(last_fetch_words));
+    CopyFetchSnapshot(last_fetch_words, fetch_words.data(), fetch_snapshot_dirty,
+                      sparse_fetch_snapshot);
+    if (fetch_snapshot_verify_left && sparse_fetch_snapshot) {
+      if (std::memcmp(last_fetch_words, fetch_words.data(), p2::native::kFetchSnapshotBytes) != 0) {
+        REXLOG_WARN("[p1-fetch-snapshot] mismatch; restoring full CPU copy");
+        std::memcpy(last_fetch_words, fetch_words.data(), p2::native::kFetchSnapshotBytes);
+        sparse_fetch_snapshot = false;
+        fetch_snapshot_verify_left = 0;
+      } else if (--fetch_snapshot_verify_left == 0) {
+        REXLOG_WARN("[p1-fetch-snapshot] verified");
+      }
+    }
     last_fetch = {submission_number, 0, nullptr, frame, fetch_offset};
-    fetch_words_changed = false;
+    fetch_snapshot_dirty = 0;
   }
 
   uint8_t* last_float_out = nullptr;
@@ -7823,34 +8416,85 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     tb_key = tbk_key;
     ++tbk_hits;
   } else {
-    uint32_t words[6 * 32];
-    uint32_t count = 0;
-    uint32_t remaining = slot_mask;
-    uint32_t slot;
-    while (rex::bit_scan_forward(remaining, &slot)) {
-      remaining &= ~(1u << slot);
-      std::memcpy(&words[count],
-                  &r[rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6],
-                  6 * sizeof(uint32_t));
-      count += 6;
+    bool front_hit = false;
+    uint32_t front_idx = 0;
+    uint64_t front_gens[8] = {};
+    uint32_t front_count = 0;
+    const uint32_t slot_pop = uint32_t(std::popcount(slot_mask));
+    if (tb_front_enabled && slot_mask && slot_pop <= 8u &&
+        !(tbk_reuse && tb_key_verify && tbk_verified < tb_key_verify)) {
+      front_idx = uint32_t(((st.tb_seed ^ (uint64_t(slot_mask) * 0x9E3779B97F4A7C15ull)) >> 20) & 255u);
+      const TbFrontEntry& fe = tb_front[front_idx];
+      uint32_t rem = slot_mask;
+      uint32_t fslot = 0;
+      bool gens_match = fe.valid && fe.seed == st.tb_seed && fe.mask == slot_mask;
+      while (rex::bit_scan_forward(rem, &fslot)) {
+        rem &= ~(1u << fslot);
+        const uint64_t g = owner->fetch_slot_gen_[fslot];
+        front_gens[front_count] = g;
+        if (gens_match && fe.gens[front_count] != g) gens_match = false;
+        ++front_count;
+      }
+      if (gens_match && tb_front_verify_left == 0) {
+        tb_key = fe.key;
+        front_hit = true;
+      }
     }
-    const bool memo = RingHashMemoOn();
-    if (memo && tbm_valid && tbm_layout == layout && tbm_vs == vs && tbm_ps == ps && tbm_mask == slot_mask &&
-        tbm_count == count && std::memcmp(tbm_words, words, count * sizeof(uint32_t)) == 0) {
-      tb_key = tbm_key;
-      ++tbm_hits;
-    } else {
-      tb_key = XXH3_64bits_withSeed(words, count * sizeof(uint32_t), st.tb_seed ^ slot_mask);
-      if (memo) {
-        tbm_valid = true;
-        tbm_layout = layout;
-        tbm_vs = vs;
-        tbm_ps = ps;
-        tbm_mask = slot_mask;
-        tbm_count = count;
-        std::memcpy(tbm_words, words, count * sizeof(uint32_t));
-        tbm_key = tb_key;
-        ++tbm_misses;
+    if (!front_hit) {
+      uint32_t words[6 * 32];
+      uint32_t count = 0;
+      uint32_t remaining = slot_mask;
+      uint32_t slot;
+      while (rex::bit_scan_forward(remaining, &slot)) {
+        remaining &= ~(1u << slot);
+        std::memcpy(&words[count],
+                    &r[rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6],
+                    6 * sizeof(uint32_t));
+        count += 6;
+      }
+      const bool memo = RingHashMemoOn();
+      if (memo && tbm_valid && tbm_layout == layout && tbm_vs == vs && tbm_ps == ps && tbm_mask == slot_mask &&
+          tbm_count == count && std::memcmp(tbm_words, words, count * sizeof(uint32_t)) == 0) {
+        tb_key = tbm_key;
+        ++tbm_hits;
+      } else {
+        tb_key = XXH3_64bits_withSeed(words, count * sizeof(uint32_t), st.tb_seed ^ slot_mask);
+        if (memo) {
+          tbm_valid = true;
+          tbm_layout = layout;
+          tbm_vs = vs;
+          tbm_ps = ps;
+          tbm_mask = slot_mask;
+          tbm_count = count;
+          std::memcpy(tbm_words, words, count * sizeof(uint32_t));
+          tbm_key = tb_key;
+          ++tbm_misses;
+        }
+      }
+      if (tb_front_enabled && slot_mask && slot_pop <= 8u) {
+        TbFrontEntry& fe = tb_front[front_idx];
+        if (tb_front_verify_left > 0 && fe.valid && fe.seed == st.tb_seed && fe.mask == slot_mask) {
+          bool gens_match = fe.count == front_count;
+          for (uint32_t k = 0; k < front_count && gens_match; ++k) {
+            if (fe.gens[k] != front_gens[k]) gens_match = false;
+          }
+          if (gens_match) {
+            --tb_front_verify_left;
+            if (fe.key != tb_key) {
+              REXLOG_WARN("[native] tb front cache MISMATCH mask={:08X}; disabled", slot_mask);
+              tb_front_enabled = false;
+              tb_front_verify_left = 0;
+            } else if (tb_front_verify_left == 0) {
+              REXLOG_WARN("[native] tb front cache verified");
+            }
+          }
+        }
+        fe.seed = st.tb_seed;
+        fe.mask = slot_mask;
+        fe.count = front_count;
+        fe.key = tb_key;
+        for (uint32_t k = 0; k < front_count; ++k) fe.gens[k] = front_gens[k];
+        fe.valid = true;
       }
     }
     if (tb_key_gen) {
@@ -8004,9 +8648,8 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       }
       uint64_t set_key =
           XXH3_64bits_withSeed(key_words, sizeof(uint64_t) * info_count, uint64_t(set_layout));
-      auto cached = texture_set_cache.find(set_key);
-      if (cached != texture_set_cache.end()) {
-        tb.sets[stage] = cached->second;
+      if (auto* cached = texture_set_cache.find(set_key)) {
+        tb.sets[stage] = *cached;
         continue;
       }
       if (texture_set_cache.size() >= 16384) {
@@ -8014,7 +8657,7 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       }
       VkDescriptorSet set = AllocatePersistentSet(set_layout);
       if (!set) return skip(11);
-      texture_set_cache.emplace(set_key, set);
+      texture_set_cache[set_key] = set;
       VkWriteDescriptorSet writes[2] = {};
       uint32_t write_count = 0;
       if (!texture_bindings.empty()) {
@@ -8151,45 +8794,53 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   }
 
   // Dynamic state.
-  if (std::memcmp(&st.vp, &bound_viewport, sizeof(st.vp))) {
-    d.flags |= kDrawViewport;
-    d.viewport = st.vp;
-    bound_viewport = st.vp;
+  const bool same_dyn_setup = fast_state_diff && bound_setup_generation == setup_generation &&
+                              bound_setup_generation != 0 &&
+                              bound_pass_extent.width == pass_extent.width &&
+                              bound_pass_extent.height == pass_extent.height;
+  if (!same_dyn_setup) {
+    if (std::memcmp(&st.vp, &bound_viewport, sizeof(st.vp))) {
+      d.flags |= kDrawViewport;
+      d.viewport = st.vp;
+      bound_viewport = st.vp;
+    }
+    VkRect2D sr;
+    sr.offset.x = int32_t(std::min(st.scissor.offset[0], pass_extent.width));
+    sr.offset.y = int32_t(std::min(st.scissor.offset[1], pass_extent.height));
+    sr.extent.width = std::min(st.scissor.extent[0], pass_extent.width - uint32_t(sr.offset.x));
+    sr.extent.height = std::min(st.scissor.extent[1], pass_extent.height - uint32_t(sr.offset.y));
+    if (std::memcmp(&sr, &bound_scissor, sizeof(sr))) {
+      d.flags |= kDrawScissor;
+      d.scissor = sr;
+      bound_scissor = sr;
+    }
+    if (std::memcmp(&st.bias_constant, &bound_depth_bias[0], sizeof(float)) ||
+        std::memcmp(&st.bias_slope, &bound_depth_bias[1], sizeof(float))) {
+      d.flags |= kDrawDepthBias;
+      d.bias_constant = st.bias_constant;
+      d.bias_slope = st.bias_slope;
+      bound_depth_bias[0] = st.bias_constant;
+      bound_depth_bias[1] = st.bias_slope;
+    }
+    if (std::memcmp(st.blend_constants, bound_blend_constants, sizeof(st.blend_constants))) {
+      d.flags |= kDrawBlend;
+      std::memcpy(d.blend, st.blend_constants, sizeof(d.blend));
+      std::memcpy(bound_blend_constants, st.blend_constants, sizeof(st.blend_constants));
+    }
+    std::memcpy(d.stencil, st.stencil, sizeof(d.stencil));
+    if (st.stencil[0] != bound_stencil[0] || st.stencil[1] != bound_stencil[1]) {
+      d.flags |= kDrawStencilCompare;
+    }
+    if (st.stencil[2] != bound_stencil[2] || st.stencil[3] != bound_stencil[3]) {
+      d.flags |= kDrawStencilWrite;
+    }
+    if (st.stencil[4] != bound_stencil[4] || st.stencil[5] != bound_stencil[5]) {
+      d.flags |= kDrawStencilReference;
+    }
+    std::memcpy(bound_stencil, st.stencil, sizeof(st.stencil));
+    bound_setup_generation = setup_generation;
+    bound_pass_extent = pass_extent;
   }
-  VkRect2D sr;
-  sr.offset.x = int32_t(std::min(st.scissor.offset[0], pass_extent.width));
-  sr.offset.y = int32_t(std::min(st.scissor.offset[1], pass_extent.height));
-  sr.extent.width = std::min(st.scissor.extent[0], pass_extent.width - uint32_t(sr.offset.x));
-  sr.extent.height = std::min(st.scissor.extent[1], pass_extent.height - uint32_t(sr.offset.y));
-  if (std::memcmp(&sr, &bound_scissor, sizeof(sr))) {
-    d.flags |= kDrawScissor;
-    d.scissor = sr;
-    bound_scissor = sr;
-  }
-  if (std::memcmp(&st.bias_constant, &bound_depth_bias[0], sizeof(float)) ||
-      std::memcmp(&st.bias_slope, &bound_depth_bias[1], sizeof(float))) {
-    d.flags |= kDrawDepthBias;
-    d.bias_constant = st.bias_constant;
-    d.bias_slope = st.bias_slope;
-    bound_depth_bias[0] = st.bias_constant;
-    bound_depth_bias[1] = st.bias_slope;
-  }
-  if (std::memcmp(st.blend_constants, bound_blend_constants, sizeof(st.blend_constants))) {
-    d.flags |= kDrawBlend;
-    std::memcpy(d.blend, st.blend_constants, sizeof(d.blend));
-    std::memcpy(bound_blend_constants, st.blend_constants, sizeof(st.blend_constants));
-  }
-  std::memcpy(d.stencil, st.stencil, sizeof(d.stencil));
-  if (st.stencil[0] != bound_stencil[0] || st.stencil[1] != bound_stencil[1]) {
-    d.flags |= kDrawStencilCompare;
-  }
-  if (st.stencil[2] != bound_stencil[2] || st.stencil[3] != bound_stencil[3]) {
-    d.flags |= kDrawStencilWrite;
-  }
-  if (st.stencil[4] != bound_stencil[4] || st.stencil[5] != bound_stencil[5]) {
-    d.flags |= kDrawStencilReference;
-  }
-  std::memcpy(bound_stencil, st.stencil, sizeof(st.stencil));
 
   d.count = draw_count;
   if (host_indexed) {
@@ -8447,16 +9098,74 @@ void Renderer::Impl::Resolve() {
   bool copy = dest_base != 0 &&
               (copy_control.copy_command == xenos::CopyCommand::kRaw ||
                copy_control.copy_command == xenos::CopyCommand::kConvert);
+  bool fast_skipped_shadow = false;
+  // Resolve dedup: a color resolve identical to one earlier this frame whose
+  // source has had no draw/clear since (draw_gen unchanged) is redundant — the
+  // destination already holds exactly what this resolve would write. The key
+  // captures every register that affects the output, so any difference misses.
+  if (resolve_dedup && copy && !is_depth && source) {
+    if (resolve_dedup_frame != frame) {
+      resolve_dedup_map.clear();
+      resolve_dedup_frame = frame;
+    }
+    struct DedupKey {
+      RenderTargetKey s;
+      uint32_t dest_base;
+      int32_t x0, y0, x1, y1;
+      uint32_t dest_fmt;
+      int32_t exp_bias;
+      uint32_t endian_swap;
+      uint32_t sample_sel;
+    } key = {source_key,
+             dest_base & 0x1FFFFFFF,
+             x0, y0, x1, y1,
+             uint32_t(dest_info.copy_dest_format),
+             int32_t(dest_info.copy_dest_exp_bias),
+             (uint32_t(dest_info.copy_dest_endian) << 2) | uint32_t(dest_info.copy_dest_swap),
+             uint32_t(copy_control.copy_sample_select)};
+    const uint64_t dkey = XXH3_64bits(&key, sizeof(key));
+    const uint32_t db = dest_base & 0x1FFFFFFF;
+    auto it = resolve_dedup_map.find(dkey);
+    if (it != resolve_dedup_map.end() && it->second.draw_gen == source->draw_gen) {
+      ++work_resolve_dedup_candidates;
+      if (resolve_dedup_apply) {
+        ++work_resolve_dedup_skipped;
+        return;
+      }
+    } else {
+      // This resolve (re)writes dest db: drop stale entries for db so a later
+      // identical resolve cannot skip over content another resolve left there.
+      for (auto i = resolve_dedup_map.begin(); i != resolve_dedup_map.end();) {
+        if (i->second.dest_base == db)
+          i = resolve_dedup_map.erase(i);
+        else
+          ++i;
+      }
+      resolve_dedup_map[dkey] = ResolveDedupVal{source->draw_gen, db};
+    }
+  }
   if (copy) {
-    VkMemoryBarrier to_transfer = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                       VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    RecordPassCommand(BarrierCommand{current().main, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT, to_transfer});
+    auto emit_to_transfer = [&](VkCommandBuffer cb) {
+      VkMemoryBarrier to_transfer = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                         VK_ACCESS_TRANSFER_WRITE_BIT,
+                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+      if (!cb) {
+        RecordPassCommand(BarrierCommand{current().main, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, to_transfer});
+      } else {
+        dfn().vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr, 0, nullptr);
+      }
+    };
+    if (!skip_redundant_resolve_barrier) {
+      emit_to_transfer(VK_NULL_HANDLE);
+    }
     // Sized by what the resolve covers, not by the destination pitch (aligned
     // to 32): textures sample the image across its whole size, and the game
     // samples its full-screen resolves at 1040 wide, where the pitch made the
@@ -8611,13 +9320,81 @@ void Renderer::Impl::Resolve() {
         dest_info.copy_dest_format == xenos::ColorFormat::k_16_16_16_16 &&
         dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kUnsignedInteger &&
         uint64_t(uint32_t(x0) + width) * (uint32_t(y0) + height) <= kCpuWritebackMaxTexels;
-    if (record_passes && !is_depth && !msaa && !fragment_copies && !cpu_readback_resolve &&
-        textures.StorageCapable(dest_format)) {
+    const bool can_queue_color = queue_color_resolves && copy_color_pipeline &&
+                                 sample_x == 1 && sample_y == 1 &&
+                                 !capture_all && !post_dump_next_resolve;
+    if ((record_passes || can_queue_color) && !is_depth && !msaa && !fragment_copies &&
+        !cpu_readback_resolve && textures.StorageCapable(dest_format)) {
       dest = textures.ReuseForQueuedCopy(dest_base & 0x1FFFFFFF, dest_width, dest_height,
                                          dest_format, host_swizzle);
     }
+    if (skip_shadow_drain && is_depth && msaa == 0 && !post_dump_next_resolve &&
+        depth_copy_pipeline && source->sample_view &&
+        !textures.WantsDepthWords(dest_base & 0x1FFFFFFF)) {
+      const bool had_casters = source->shadow_casters_since_resolve;
+      uint32_t atlas_row = 0;
+      ResolveDestination::Sized* atlas =
+          shadow_atlas_direct
+              ? textures.FindAtlas(dest_base & 0x1FFFFFFF, dest_width, dest_height,
+                                   dest_format, &atlas_row)
+              : nullptr;
+      ResolveDestination* existing =
+          textures.FindResolveDestination(dest_base & 0x1FFFFFFF, dest_width, dest_height,
+                                          dest_format, host_swizzle);
+      const uint64_t sdest_key =
+          (uint64_t(dest_base & 0x1FFFFFFF) << 24) ^
+          (uint64_t(dest_width) << 12) ^ uint64_t(dest_height) ^
+          (uint64_t(atlas_row) << 48);
+      if (atlas && dest_height) {
+        const uint32_t cascade = atlas_row / dest_height;
+        ShadowClearedEntry* cached =
+            (shadow_max_cascades < 4 && cascade >= shadow_max_cascades && !had_casters)
+                ? shadow_cleared_dests.find(sdest_key)
+                : nullptr;
+        if (ShadowCascadeSkipped(cascade) ||
+            (cached && cached->view == atlas->storage_view && atlas->storage_view != VK_NULL_HANDLE)) {
+          source->shadow_casters_since_resolve = false;
+          if (shadow_stagger && cascade != shadow_cascade && !shadow_stagger_broken) {
+            shadow_stagger_broken = true;
+            REXLOG_WARN("[native] shadow stagger off: cascade {} resolved as number {} of the frame",
+                        cascade, shadow_cascade);
+          }
+          if (!shadow_rt_known && shadow_depth_clamp) {
+            ClearSetupCache();
+            CurrentSetup().valid = false;
+          }
+          shadow_rt_known = true;
+          shadow_rt_base = source->key.base_tiles;
+          shadow_rt_pitch = source->key.pitch;
+          shadow_rt_format = source->key.format;
+          shadow_cascade = cascade + 1;
+          atlas->filled = true;
+          if (existing) existing->guest_pitch = r.Get<reg::RB_COPY_DEST_PITCH>().copy_dest_pitch;
+          ++work_shadow_skipped_resolves;
+          fast_skipped_shadow = true;
+        }
+      } else if (shadow_square_detect && shadow_max_cascades < 4 && width == height &&
+                 width >= 512 && dest_width == dest_height && !source->ever_paired_with_color &&
+                 !had_casters && existing) {
+        if (shadow_cascade >= shadow_max_cascades) {
+          ShadowClearedEntry* cached = shadow_cleared_dests.find(sdest_key);
+          if (cached && cached->view == existing->view &&
+              cached->sized_count == existing->sized.size() && existing->view != VK_NULL_HANDLE) {
+            source->shadow_casters_since_resolve = false;
+            shadow_rt_known = true;
+            shadow_rt_base = source->key.base_tiles;
+            shadow_rt_pitch = source->key.pitch;
+            shadow_rt_format = source->key.format;
+            ++shadow_cascade;
+            existing->guest_pitch = r.Get<reg::RB_COPY_DEST_PITCH>().copy_dest_pitch;
+            ++work_shadow_skipped_resolves;
+            fast_skipped_shadow = true;
+          }
+        }
+      }
+    }
     const bool defer_copy = dest != nullptr;
-    if (!defer_copy) {
+    if (!fast_skipped_shadow && !defer_copy) {
       c = cmd();
       dest = textures.GetResolveDestination(dest_base & 0x1FFFFFFF, dest_width, dest_height,
                                             dest_format, host_swizzle, c);
@@ -8627,6 +9404,7 @@ void Renderer::Impl::Resolve() {
     // 3=depth scratch, 4=blit, 5=resolve image, 6=copy image,
     // 7=unsupported depth, 8=depth descriptor failure, 9=depth words direct.
     bool atlas_written = false;
+    bool skip_empty_shadow_copy = false;
     if (dest) {
       if (is_depth) {
         // Depth cannot be copied into a color image directly. It goes through
@@ -8648,6 +9426,8 @@ void Renderer::Impl::Resolve() {
         if (msaa == 0 && depth_copy_pipeline && source->sample_view &&
             !textures.WantsDepthWords(dest_base & 0x1FFFFFFF)) {
           // The usual case: the game samples the resolve only as depth.
+          const bool had_casters = source->shadow_casters_since_resolve;
+          source->shadow_casters_since_resolve = false;
           uint32_t atlas_row = 0;
           ResolveDestination::Sized* atlas =
               shadow_atlas_direct
@@ -8655,6 +9435,14 @@ void Renderer::Impl::Resolve() {
                                        dest_format, &atlas_row)
                   : nullptr;
           bool cascade_skipped = false;
+          bool record_empty_shadow_dest = false;
+          const uint64_t sdest_key =
+              (uint64_t(dest_base & 0x1FFFFFFF) << 24) ^
+              (uint64_t(dest_width) << 12) ^ uint64_t(dest_height) ^
+              (uint64_t(atlas_row) << 48);
+          if (shadow_cleared_dests.size() > 64) {
+            shadow_cleared_dests.clear();
+          }
           if (atlas && dest_height) {
             const uint32_t cascade = atlas_row / dest_height;
             if (shadow_stagger && cascade != shadow_cascade && !shadow_stagger_broken) {
@@ -8677,7 +9465,48 @@ void Renderer::Impl::Resolve() {
               cascade_skipped = true;
               atlas_written = true;
               ++work_shadow_skipped_resolves;
+            } else if (shadow_max_cascades < 4 && cascade >= shadow_max_cascades && !had_casters) {
+              ShadowClearedEntry* cached = shadow_cleared_dests.find(sdest_key);
+              if (cached && cached->view == atlas->storage_view && atlas->storage_view != VK_NULL_HANDLE) {
+                cascade_skipped = true;
+                atlas_written = true;
+                ++work_shadow_skipped_resolves;
+              } else {
+                record_empty_shadow_dest = true;
+              }
+            } else if (ShadowClearedEntry* cached = shadow_cleared_dests.find(sdest_key)) {
+              cached->view = VK_NULL_HANDLE;
             }
+          } else if (shadow_square_detect && shadow_max_cascades < 4 && width == height &&
+                     width >= 512 && dest_width == dest_height && !source->ever_paired_with_color) {
+            if (!shadow_rt_known) {
+              if (shadow_depth_clamp) {
+                ClearSetupCache();
+                CurrentSetup().valid = false;
+              }
+              REXLOG_WARN("[native] shadow square detect active: base=t{} pitch={} {}x{} max_cascades={}",
+                          source->key.base_tiles, source->key.pitch, width, height, shadow_max_cascades);
+            }
+            shadow_rt_known = true;
+            shadow_rt_base = source->key.base_tiles;
+            shadow_rt_pitch = source->key.pitch;
+            shadow_rt_format = source->key.format;
+            const uint32_t cascade = shadow_cascade++;
+            if (cascade >= shadow_max_cascades && !had_casters) {
+              ShadowClearedEntry* cached = shadow_cleared_dests.find(sdest_key);
+              if (cached && cached->view == dest->view &&
+                  cached->sized_count == dest->sized.size() && dest->view != VK_NULL_HANDLE) {
+                cascade_skipped = true;
+                skip_empty_shadow_copy = true;
+                ++work_shadow_skipped_resolves;
+              } else {
+                record_empty_shadow_dest = true;
+              }
+            } else if (ShadowClearedEntry* cached = shadow_cleared_dests.find(sdest_key)) {
+              cached->view = VK_NULL_HANDLE;
+            }
+          } else if (ShadowClearedEntry* cached = shadow_cleared_dests.find(sdest_key)) {
+            cached->view = VK_NULL_HANDLE;
           }
           auto atlas_written_now = [&]() {
             // The destination's own image is left as it was, and CopyToSized below skipped:
@@ -8707,6 +9536,11 @@ void Renderer::Impl::Resolve() {
                                        atlas && shadow_empty_lit)) {
             probe_path = 10;
             if (atlas) atlas_written_now();
+            if (record_empty_shadow_dest) {
+              shadow_cleared_dests[sdest_key] = {
+                  atlas ? atlas->storage_view : dest->view,
+                  atlas ? 0 : dest->sized.size()};
+            }
           } else {
           VkMemoryBarrier to_compute = {
               VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -8719,25 +9553,11 @@ void Renderer::Impl::Resolve() {
                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                   VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &to_compute, 0, nullptr, 0, nullptr);
-          VkDescriptorSet set = AllocateSet(depth_copy_set_layout);
+          VkDescriptorSet set = ResolveCopySet(source->sample_view,
+              atlas ? atlas->storage_view : dest->view, true);
           if (!set && resolve_probe_enabled) probe_path = 8;
           if (set) {
             probe_path = 2;
-            VkDescriptorImageInfo images[2] = {
-                {VK_NULL_HANDLE, source->sample_view, VK_IMAGE_LAYOUT_GENERAL},
-                {VK_NULL_HANDLE, atlas ? atlas->storage_view : dest->view,
-                 VK_IMAGE_LAYOUT_GENERAL}};
-            VkWriteDescriptorSet writes[2] = {};
-            for (uint32_t i = 0; i < 2; ++i) {
-              writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-              writes[i].dstSet = set;
-              writes[i].dstBinding = i;
-              writes[i].descriptorCount = 1;
-              writes[i].descriptorType =
-                  i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-              writes[i].pImageInfo = &images[i];
-            }
-            dfn().vkUpdateDescriptorSets(vk, 2, writes, 0, nullptr);
             int32_t params[9] = {x0, y0, int32_t(width), int32_t(height),
                                  int32_t(sample_x), int32_t(sample_y), 0, int32_t(atlas_row),
                                  (atlas && shadow_empty_lit) ? 1 : 0};
@@ -8748,6 +9568,11 @@ void Renderer::Impl::Resolve() {
                                      sizeof(params), params);
             dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
             if (atlas) atlas_written_now();
+            if (record_empty_shadow_dest) {
+              shadow_cleared_dests[sdest_key] = {
+                  atlas ? atlas->storage_view : dest->view,
+                  atlas ? 0 : dest->sized.size()};
+            }
           }
           // Readers: the draws, CopyToSized below, and the next depth test.
           VkMemoryBarrier after_compute = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -8772,6 +9597,7 @@ void Renderer::Impl::Resolve() {
         } else if (msaa == 0 && depth_scratch && depth_convert_pipeline &&
                    packed_offset + texels * 4 <= kDepthScratchSize) {
           probe_path = 3;
+          if (skip_redundant_resolve_barrier) emit_to_transfer(c);
           VkBufferImageCopy regions[2] = {};
           regions[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
           regions[0].imageOffset = {x0, y0, 0};
@@ -8838,13 +9664,14 @@ void Renderer::Impl::Resolve() {
                                   sample_x, sample_y, resolve_scale, resolve_clamp,
                                   textures.ColorAttachmentCapable(dest->format)
                                       ? dest->format
-                                      : VK_FORMAT_UNDEFINED)) {
+                                      : VK_FORMAT_UNDEFINED, true)) {
         probe_path = 1;
         // Mercenaries 2: done by compute with the resolve's exponent bias, the destination
         // format's range and the samples averaged (copy_color.cs.glsl).
       } else if (sample_x * sample_y > 1) {
         if (!c) c = cmd();
         probe_path = 4;
+        if (skip_redundant_resolve_barrier) emit_to_transfer(c);
         // Samples drawn as pixels (SampleScaleX/Y): a filtered blit averages each
         // pixel's samples, as the guest's resolve does.
         VkImageBlit blit = {};
@@ -8859,6 +9686,7 @@ void Renderer::Impl::Resolve() {
                                      VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
       } else if (msaa) {
         probe_path = 5;
+        if (skip_redundant_resolve_barrier) emit_to_transfer(c);
         VkImageResolve resolve = {};
         resolve.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         resolve.dstSubresource = resolve.srcSubresource;
@@ -8872,12 +9700,13 @@ void Renderer::Impl::Resolve() {
                                   1, 1.0f, 0,
                                   textures.ColorAttachmentCapable(dest->format)
                                       ? dest->format
-                                      : VK_FORMAT_UNDEFINED)) {
+                                      : VK_FORMAT_UNDEFINED, true)) {
         probe_path = 1;
         // Done by compute (see copy_color.cs.glsl).
       } else {
         if (!c) c = cmd();
         probe_path = 6;
+        if (skip_redundant_resolve_barrier) emit_to_transfer(c);
         VkImageCopy region = {};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.dstSubresource = region.srcSubresource;
@@ -8887,7 +9716,7 @@ void Renderer::Impl::Resolve() {
         Extra(device).vkCmdCopyImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
                              VK_IMAGE_LAYOUT_GENERAL, 1, &region);
       }
-      if (!atlas_written) {
+      if (!atlas_written && !skip_empty_shadow_copy) {
         CountSizedCopies(*dest);
         if (!defer_copy) textures.CopyToSized(*dest, c);
       }
@@ -8938,7 +9767,7 @@ void Renderer::Impl::Resolve() {
     // After a copy the clear must wait for it (it reads what the clear
     // overwrites). Without one, the clear only follows earlier rendering,
     // which the pending resolve barrier or pass order already covers.
-    if (copy) {
+    if (copy && !fast_skipped_shadow) {
       VkMemoryBarrier to_clear = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
@@ -8967,6 +9796,10 @@ void Renderer::Impl::Resolve() {
     }
     EndPass(PassEnd::ClearBegin);
     if (BeginPass(clear_targets)) {
+      if (resolve_dedup) {
+        if (color_target) ++color_target->draw_gen;
+        if (depth_target) ++depth_target->draw_gen;
+      }
       ClearCommand clear_cmd{};
       clear_cmd.commands = current().main;
       auto& attachments = clear_cmd.attachments;
@@ -9306,6 +10139,7 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
     }
 #endif
     g_p2_light_trust = trust_on;
+    g_p2_immutable_trust = REXCVAR_GET(p2_texture_immutable_trust);
     const uint32_t bt_mode = REXCVAR_GET(p2_binding_targeted);
     bool bt_on = bt_mode == 1;
 #if defined(__SWITCH__)
@@ -9451,6 +10285,11 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
                 "vertex/index data hashed; depth prepass draws skipped {}, reflection draws skipped {}",
                 skin_log_fresh, skin_log_same, (vertex_hash_bytes - hash_bytes_at_report) >> 20,
                 work_prepass_skipped - prepass_at_report, work_reflection_skipped - reflection_at_report);
+    if (resolve_dedup) {
+      REXLOG_INFO("[native] resolve_dedup: redundant candidates {} (apply={} skipped {})",
+                  work_resolve_dedup_candidates - resolve_dedup_candidates_at_report,
+                  resolve_dedup_apply, work_resolve_dedup_skipped - resolve_dedup_skipped_at_report);
+    }
     REXLOG_INFO("[native] hashed MB/ranges: index {}/{}, small exact {}/{}, changed exact {}/{}, sampled {}/{}",
                 hash_class_bytes[0] >> 20, hash_class_ranges[0], hash_class_bytes[1] >> 20, hash_class_ranges[1],
                 hash_class_bytes[2] >> 20, hash_class_ranges[2], hash_class_bytes[3] >> 20, hash_class_ranges[3]);
@@ -9477,11 +10316,14 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
     for (int i = 0; i < 4; ++i) hash_class_bytes[i] = hash_class_ranges[i] = 0;
     prepass_at_report = work_prepass_skipped;
     reflection_at_report = work_reflection_skipped;
+    resolve_dedup_candidates_at_report = work_resolve_dedup_candidates;
+    resolve_dedup_skipped_at_report = work_resolve_dedup_skipped;
     skin_log_fresh = skin_log_same = 0;
     hash_bytes_at_report = vertex_hash_bytes;
   }
   profile_frame = profile_pool && frame % 16 == 0;
   PollCompleted();
+  ReportFencePoll();
   ProfileReport();
   ReportWorkStats();
   ReportResolveProbe();
@@ -9871,6 +10713,8 @@ void Renderer::LoadShader(xenos::ShaderType type, const uint32_t* ucode, uint32_
   uint64_t sample = 0;
   uint64_t head = 0;
   const uint32_t head_words = std::min(dword_count, 16u);
+  const uint32_t tail_words_n = std::min(dword_count, 4u);
+  const uint32_t* tail_ptr = ucode + (dword_count - tail_words_n);
   auto& last = impl_->last_shader_load[type == xenos::ShaderType::kVertex ? 0 : 1];
   auto remember = [&](VulkanShader* shader) {
     last.location = location;
@@ -9891,27 +10735,90 @@ void Renderer::LoadShader(xenos::ShaderType type, const uint32_t* ucode, uint32_
       return;
     }
     auto* known = impl_->FindKnownShader(location);
-    head = XXH3_64bits(ucode, std::min(dword_count, 16u) * sizeof(uint32_t));
-    if (known && known->verified_frame == impl_->frame && known->head == head) {
-      if (type == xenos::ShaderType::kVertex) {
-        impl_->active_vs = known->shader;
-      } else {
-        impl_->active_ps = known->shader;
+    if (impl_->shader_head_cmp_enabled) {
+      if (known && known->verified_frame == impl_->frame && known->head_count == head_words &&
+          std::memcmp(known->head_words, ucode, head_words * sizeof(uint32_t)) == 0) {
+        if (type == xenos::ShaderType::kVertex) {
+          impl_->active_vs = known->shader;
+        } else {
+          impl_->active_ps = known->shader;
+        }
+        remember(known->shader);
+        return;
       }
-      remember(known->shader);
-      return;
-    }
-    sample = XXH3_64bits(ucode, dword_count * sizeof(uint32_t));
-    if (known && known->sample == sample) {
-      known->verified_frame = impl_->frame;
-      known->head = head;
-      if (type == xenos::ShaderType::kVertex) {
-        impl_->active_vs = known->shader;
-      } else {
-        impl_->active_ps = known->shader;
+      if (known && impl_->shader_trust_enabled && known->verified_frame != impl_->frame &&
+          known->unchanged_frames >= 4 && known->head_count == head_words &&
+          known->tail_count == tail_words_n &&
+          std::memcmp(known->head_words, ucode, head_words * sizeof(uint32_t)) == 0 &&
+          std::memcmp(known->tail_words, tail_ptr, tail_words_n * sizeof(uint32_t)) == 0 &&
+          (((impl_->frame + (guest_address >> 8)) & 63u) != 0)) {
+        bool trust_ok = true;
+        if (impl_->shader_trust_verify_left > 0) {
+          const uint64_t chk = XXH3_64bits(ucode, dword_count * sizeof(uint32_t));
+          if (chk != known->sample) {
+            REXLOG_WARN("[native] shader trust MISMATCH addr={:08X}; disabled", guest_address);
+            impl_->shader_trust_enabled = false;
+            impl_->shader_trust_verify_left = 0;
+            trust_ok = false;
+          } else if (--impl_->shader_trust_verify_left == 0) {
+            REXLOG_WARN("[native] shader trust verified");
+          }
+        }
+        if (trust_ok) {
+          known->verified_frame = impl_->frame;
+          if (type == xenos::ShaderType::kVertex) {
+            impl_->active_vs = known->shader;
+          } else {
+            impl_->active_ps = known->shader;
+          }
+          remember(known->shader);
+          return;
+        }
       }
-      remember(known->shader);
-      return;
+      sample = XXH3_64bits(ucode, dword_count * sizeof(uint32_t));
+      if (known && known->sample == sample) {
+        known->verified_frame = impl_->frame;
+        known->head_count = head_words;
+        std::memcpy(known->head_words, ucode, head_words * sizeof(uint32_t));
+        known->tail_count = tail_words_n;
+        std::memcpy(known->tail_words, tail_ptr, tail_words_n * sizeof(uint32_t));
+        if (known->unchanged_frames < 255u) ++known->unchanged_frames;
+        if (type == xenos::ShaderType::kVertex) {
+          impl_->active_vs = known->shader;
+        } else {
+          impl_->active_ps = known->shader;
+        }
+        remember(known->shader);
+        return;
+      }
+    } else {
+      head = XXH3_64bits(ucode, std::min(dword_count, 16u) * sizeof(uint32_t));
+      if (known && known->verified_frame == impl_->frame && known->head == head) {
+        if (type == xenos::ShaderType::kVertex) {
+          impl_->active_vs = known->shader;
+        } else {
+          impl_->active_ps = known->shader;
+        }
+        remember(known->shader);
+        return;
+      }
+      sample = XXH3_64bits(ucode, dword_count * sizeof(uint32_t));
+      if (known && known->sample == sample) {
+        known->verified_frame = impl_->frame;
+        known->head = head;
+        known->head_count = head_words;
+        std::memcpy(known->head_words, ucode, head_words * sizeof(uint32_t));
+        known->tail_count = tail_words_n;
+        std::memcpy(known->tail_words, tail_ptr, tail_words_n * sizeof(uint32_t));
+        if (known->unchanged_frames < 255u) ++known->unchanged_frames;
+        if (type == xenos::ShaderType::kVertex) {
+          impl_->active_vs = known->shader;
+        } else {
+          impl_->active_ps = known->shader;
+        }
+        remember(known->shader);
+        return;
+      }
     }
   }
   uint64_t hash = guest_address ? sample : XXH3_64bits(ucode, dword_count * sizeof(uint32_t));
@@ -9945,7 +10852,12 @@ void Renderer::LoadShader(xenos::ShaderType type, const uint32_t* ucode, uint32_
     impl_->active_ps = shader;
   }
   if (location) {
-    impl_->shaders_by_location[location] = {shader, sample, impl_->frame, head};
+    Impl::KnownShader ks{shader, sample, impl_->frame, head};
+    ks.head_count = head_words;
+    std::memcpy(ks.head_words, ucode, head_words * sizeof(uint32_t));
+    ks.tail_count = tail_words_n;
+    std::memcpy(ks.tail_words, tail_ptr, tail_words_n * sizeof(uint32_t));
+    impl_->shaders_by_location[location] = ks;
     remember(shader);
   }
 }

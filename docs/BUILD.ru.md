@@ -1,4 +1,4 @@
-# Сборка Prototype 2 — 1.0
+# Сборка Prototype 2 — 1.1
 
 [English](BUILD.en.md)
 
@@ -23,7 +23,7 @@ git -C reference/mesa-switch-src apply ../../patches/mesa-switch.patch
 python tools/materialize_dependency_links.py
 ```
 
-SDK-патч включает 65 изменённых/добавленных файлов, в том числе совместимые ARM64/потоки/рендерер/очередь вывода. SDK и Mesa не входят готовыми библиотеками в исходный пакет. Сохраняйте глобальное определение `REX_HAS_FIDELITYFX_SDK=1` в switch/CMakeLists: оно влияет на layout класса Presenter, поэтому при изменении требуется полная пересборка всех зависимых целей.
+SDK-патч включает 77 изменённых/добавленных файлов (плюс `patches/ffmpeg-wmaprodec.patch`, применяемый автоматически при материализации зависимостей), в том числе совместимые ARM64/потоки/рендерер/очередь вывода. SDK и Mesa не входят готовыми библиотеками в исходный пакет. Сохраняйте глобальное определение `REX_HAS_FIDELITYFX_SDK=1` в switch/CMakeLists: оно влияет на layout класса Presenter, поэтому при изменении требуется полная пересборка всех зависимых целей.
 
 ## 2. Данные и кодогенерация
 
@@ -63,13 +63,13 @@ bash tools/build_switch.sh
 
 ## 5. Пакет
 
-Поместите NRO и `config/prototype2.toml` в `switch/Prototype2/`, добавьте `p2mem.nsp` (`bash tools/build_p2mem.sh` → `out/p2mem/exefs.nsp`, переименовать в `p2mem.nsp`), VERSION 1.0, лицензии и двуязычные инструкции. Для публичного релиза не добавляйте game_root, prod.keys/title.keys, личные сохранения/журналы. Для собственной установки добавьте данные своего диска отдельно. Метод title takeover не требует NSP-форвардера. 
+Поместите NRO и `config/prototype2.toml` в `switch/Prototype2/`, добавьте `p2mem.nsp` (`bash tools/build_p2mem.sh` → `out/p2mem/exefs.nsp`, переименовать в `p2mem.nsp`), VERSION 1.1, лицензии и двуязычные инструкции. Для публичного релиза не добавляйте game_root, prod.keys/title.keys, личные сохранения/журналы. Для собственной установки добавьте данные своего диска отдельно. Метод title takeover не требует NSP-форвардера. 
 
 ## Структура исходников
 
-`project/src` — ручные хуки/нативный renderer; `switch` — CMake/Horizon; `tools` — кодогенерация/сборка/проверки; `patches` — изменения SDK/Mesa; `config` — профиль 1.0; `docs` — RU/EN. Ни одна сборка автоматически не подключается к Switch и не перезаписывает SD.
+`project/src` — ручные хуки/нативный renderer; `switch` — CMake/Horizon; `tools` — кодогенерация/сборка/проверки; `patches` — изменения SDK/Mesa; `config` — профиль 1.1; `docs` — RU/EN. Ни одна сборка автоматически не подключается к Switch и не перезаписывает SD.
 
-## NSP-форвардер 1.0
+## NSP-форвардер 1.1
 
 После сборки NRO с иконкой/NACP используйте Git Bash, Git, Docker и собственный prod.keys:
 

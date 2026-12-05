@@ -10,7 +10,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace p2::native::constant_writes {
 
@@ -34,7 +39,11 @@ struct Changes {
 inline uint32_t LoadBig(const uint8_t* p) {
   uint32_t v;
   std::memcpy(&v, p, sizeof(v));
+#if defined(_MSC_VER)
+  return _byteswap_ulong(v);
+#else
   return __builtin_bswap32(v);
+#endif
 }
 
 // The original loop, word by word through the reader's own Read() logic. Reference for verify and tests.
@@ -92,7 +101,122 @@ inline uint32_t FetchRun(uint32_t* __restrict regs, const uint8_t* __restrict sr
   return slots;
 }
 
+// Constant registers start at 0x4000, above the MMIO aperture. This packet
+// owns the destination, so storing a differing group together is safe.
+template <bool UseNeon>
+inline bool PlainRunFor(uint32_t* __restrict regs, const uint8_t* __restrict src, uint32_t n) {
+#if defined(__aarch64__)
+  if constexpr (UseNeon) {
+    bool changed = false;
+    while (n >= 8) {
+      const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src)));
+      const uint32x4_t v1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
+      const uint32x4_t eq0 = vceqq_u32(vld1q_u32(regs), v0);
+      const uint32x4_t eq1 = vceqq_u32(vld1q_u32(regs + 4), v1);
+      if (vminvq_u32(vandq_u32(eq0, eq1)) == 0) {
+        vst1q_u32(regs, v0);
+        vst1q_u32(regs + 4, v1);
+        changed = true;
+        regs += 8;
+        src += 32;
+        n -= 8;
+        break;
+      }
+      regs += 8;
+      src += 32;
+      n -= 8;
+    }
+    if (!changed && n >= 4) {
+      const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src)));
+      const uint32x4_t eq0 = vceqq_u32(vld1q_u32(regs), v0);
+      if (vminvq_u32(eq0) == 0) {
+        vst1q_u32(regs, v0);
+        changed = true;
+      }
+      regs += 4;
+      src += 16;
+      n -= 4;
+    }
+    if (changed) {
+      while (n >= 8) {
+        vst1q_u32(regs, vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src))));
+        vst1q_u32(regs + 4, vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16))));
+        regs += 8;
+        src += 32;
+        n -= 8;
+      }
+      if (n >= 4) {
+        vst1q_u32(regs, vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src))));
+        regs += 4;
+        src += 16;
+        n -= 4;
+      }
+      for (uint32_t i = 0; i < n; ++i) {
+        regs[i] = LoadBig(src + size_t(i) * 4);
+      }
+      return true;
+    }
+    return PlainRun(regs, src, n);
+  }
+#endif
+  return PlainRun(regs, src, n);
+}
+
+template <bool UseNeon>
+inline uint32_t FetchRunFor(uint32_t* __restrict regs, const uint8_t* __restrict src, uint32_t r,
+                            uint32_t n) {
+#if defined(__aarch64__)
+  if constexpr (UseNeon) {
+    uint32_t slots = 0;
+    uint32_t slot = (r - kFetch) / 6;
+    uint32_t sub = (r - kFetch) % 6;
+    if (sub != 0) {
+      while (n && sub < 6) {
+        const uint32_t v = LoadBig(src);
+        if (regs[0] != v) {
+          regs[0] = v;
+          slots |= 1u << slot;
+        }
+        ++regs;
+        src += 4;
+        --n;
+        ++sub;
+      }
+      if (sub == 6) {
+        sub = 0;
+        ++slot;
+      }
+    }
+    while (n >= 6) {
+      const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src)));
+      const uint32x2_t v1 = vreinterpret_u32_u8(vrev32_u8(vld1_u8(src + 16)));
+      const uint32x4_t eq0 = vceqq_u32(vld1q_u32(regs), v0);
+      const uint32x2_t eq1 = vceq_u32(vld1_u32(regs + 4), v1);
+      if (vminvq_u32(vandq_u32(eq0, vcombine_u32(eq1, eq1))) == 0) {
+        vst1q_u32(regs, v0);
+        vst1_u32(regs + 4, v1);
+        slots |= 1u << slot;
+      }
+      regs += 6;
+      src += 24;
+      n -= 6;
+      ++slot;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t v = LoadBig(src + size_t(i) * 4);
+      if (regs[i] != v) {
+        regs[i] = v;
+        slots |= 1u << slot;
+      }
+    }
+    return slots;
+  }
+#endif
+  return FetchRun(regs, src, r, n);
+}
+
 // Registers [r, r + n) from contiguous source words.
+template <bool UseNeon>
 inline void Contiguous(uint32_t* registers, uint32_t r, uint32_t n, const uint8_t* src, Changes& out) {
   const uint32_t end = r + n;
   static constexpr uint32_t kBounds[5] = {kFirst, kPsFloat, kFetch, kBoolLoop, kEnd};
@@ -103,10 +227,10 @@ inline void Contiguous(uint32_t* registers, uint32_t r, uint32_t n, const uint8_
     if (a >= b) continue;
     const uint8_t* p = src + size_t(a - r) * 4;
     switch (s) {
-      case 0: if (PlainRun(registers + a, p, b - a)) out.vs_float = true; break;
-      case 1: if (PlainRun(registers + a, p, b - a)) out.ps_float = true; break;
-      case 2: out.fetch_slots |= FetchRun(registers + a, p, a, b - a); break;
-      default: if (PlainRun(registers + a, p, b - a)) out.bool_loop = true; break;
+      case 0: if (PlainRunFor<UseNeon>(registers + a, p, b - a)) out.vs_float = true; break;
+      case 1: if (PlainRunFor<UseNeon>(registers + a, p, b - a)) out.ps_float = true; break;
+      case 2: out.fetch_slots |= FetchRunFor<UseNeon>(registers + a, p, a, b - a); break;
+      default: if (PlainRunFor<UseNeon>(registers + a, p, b - a)) out.bool_loop = true; break;
     }
   }
 }
@@ -114,21 +238,22 @@ inline void Contiguous(uint32_t* registers, uint32_t r, uint32_t n, const uint8_
 
 // Same contract as Reference(); requires kFirst <= index and index + count <= kEnd (the caller's own check),
 // pos <= mask when mask != 0.
+template <bool UseNeon = false>
 inline uint32_t Fast(uint32_t* registers, uint32_t index, uint32_t count, const uint8_t* base, uint32_t mask,
                      uint32_t pos, Changes& out) {
   if (!count) return pos;
   if (!mask) {
-    detail::Contiguous(registers, index, count, base + size_t(pos) * 4, out);
+    detail::Contiguous<UseNeon>(registers, index, count, base + size_t(pos) * 4, out);
     return pos + count;
   }
   const uint32_t ring = mask + 1;
   const uint32_t first = count < ring - pos ? count : ring - pos;
-  detail::Contiguous(registers, index, first, base + size_t(pos) * 4, out);
+  detail::Contiguous<UseNeon>(registers, index, first, base + size_t(pos) * 4, out);
   uint32_t done = first;
   // A packet is shorter than the ring, but stay exact for any count: wrap as often as needed.
   while (done < count) {
     const uint32_t n = count - done < ring ? count - done : ring;
-    detail::Contiguous(registers, index + done, n, base, out);
+    detail::Contiguous<UseNeon>(registers, index + done, n, base, out);
     done += n;
   }
   return (pos + count) & mask;

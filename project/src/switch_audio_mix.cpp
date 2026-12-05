@@ -44,8 +44,21 @@ std::atomic<uint64_t> g_native_calls{0}, g_original_calls{0};
 inline float AsF(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 inline uint32_t AsU(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 // fmadds / fnmsubs as the generated code computes them.
+#if defined(__aarch64__)
+inline float Fmas(float a, float b, float c) {
+  double da = a, db = b, dc = c, res;
+  asm("fmadd %d0, %d1, %d2, %d3" : "=w"(res) : "w"(da), "w"(db), "w"(dc));
+  return float(res);
+}
+inline float Fnmsubs(float a, float b, float c) {
+  double da = a, db = b, dc = -double(c), res;
+  asm("fnmadd %d0, %d1, %d2, %d3" : "=w"(res) : "w"(da), "w"(db), "w"(dc));
+  return float(res);
+}
+#else
 inline float Fmas(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 inline float Fnmsubs(float a, float b, float c) { return float(-std::fma(double(a), double(b), -double(c))); }
+#endif
 
 inline float32x4_t LoadBE4(const uint8_t* p) {
   return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
@@ -105,7 +118,20 @@ void Native(PPCContext& ctx, uint8_t* base) {
     const uint64_t phase0 = REX_LOAD_U64(v + 104);
     if (pitch == kPitchOne && (phase0 & 0xFFF) == 0) {
       const uint32_t idx = uint32_t(phase0 >> 12);
-      for (uint32_t i = 0; i < remain; ++i)
+      const bool pow2_mask = (mask & (mask + 1u)) == 0;
+      uint32_t i = 0;
+      if (pow2_mask) {
+        for (; i + 4u <= remain; i += 4u) {
+          const uint32_t m0 = (idx + i) & mask;
+          if (m0 + 3u <= mask) {
+            vst1q_f32(A + history + i, LoadBE4(REX_RAW_ADDR(src + (m0 << 2))));
+          } else {
+            for (uint32_t q = 0; q < 4u; ++q)
+              A[history + i + q] = AsF(REX_LOAD_U32(src + (((idx + i + q) & mask) << 2)));
+          }
+        }
+      }
+      for (; i < remain; ++i)
         A[history + i] = AsF(REX_LOAD_U32(src + (((idx + i) & mask) << 2)));
     } else {
       uint64_t phase = phase0;
@@ -138,7 +164,11 @@ void Native(PPCContext& ctx, uint8_t* base) {
       const float g1 = AsF(REX_LOAD_U32(sp + 92)), g3 = AsF(REX_LOAD_U32(sp + 88));
       uint32_t k = 0;
       if (n) {
-        for (uint32_t i = 0; i < n && i < 256; ++i) A[i] = A[i] * g1;
+        const uint32_t end_n = std::min<uint32_t>(n, 256u);
+        const float32x4_t vg1 = vdupq_n_f32(g1);
+        uint32_t i = 0;
+        for (; i + 4u <= end_n; i += 4u) vst1q_f32(A + i, vmulq_f32(vld1q_f32(A + i), vg1));
+        for (; i < end_n; ++i) A[i] = A[i] * g1;
         k = n;
       }
       if (k < m) {
@@ -150,7 +180,10 @@ void Native(PPCContext& ctx, uint8_t* base) {
         }
         st[5] = AsU(g2);
       }
-      for (; k < 256; ++k) A[k] = A[k] * g3;
+      const float32x4_t vg3 = vdupq_n_f32(g3);
+      for (; (k & 3u) != 0 && k < 256u; ++k) A[k] = A[k] * g3;
+      for (; k + 4u <= 256u; k += 4u) vst1q_f32(A + k, vmulq_f32(vld1q_f32(A + k), vg3));
+      for (; k < 256u; ++k) A[k] = A[k] * g3;
       if (n > 256 || m > 256) g_failed.store(true, std::memory_order_relaxed);
     }
     // RMS.

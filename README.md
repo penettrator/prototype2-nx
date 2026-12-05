@@ -1,4 +1,4 @@
-# Prototype 2 для Nintendo Switch — 1.0
+# Prototype 2 для Nintendo Switch — 1.1
 
 [English](README.en.md)
 
@@ -64,7 +64,7 @@ SD:/switch/Prototype2/
 | Параметр | По умолчанию | Значение |
 |---|---|---|
 | `user_language` | `12` | `12` — русский, `1` — английский; доступность зависит от издания игры |
-| `p2_render_width`, `p2_render_height` | `800`, `448` | Внутреннее разрешение |
+| `p2_render_width`, `p2_render_height` | `700`, `392` | Внутреннее разрешение |
 | `present_effect` | `"fsr"` | Масштабирование изображения через FSR 1 |
 | `achievement_notifications` | `false` | Всплывающие уведомления достижений выключены |
 | `p2_native_texture_cache_mb` | `128` | Бюджет сохранения неактивных текстур, МиБ |

@@ -39,3 +39,16 @@ if config.is_file():
   text='#if defined(__SWITCH__)\n#include "config_switch_aarch64.h"\n#elif '+text[4:]
   config.write_text(text)
   print('Enabled existing Switch FFmpeg configuration')
+
+wmapro_dst = sdk / "thirdparty/FFmpeg/libavcodec/wmaprodec.c"
+wmapro_src = upstream / "thirdparty/FFmpeg/libavcodec/wmaprodec.c"
+if not wmapro_dst.is_file() and wmapro_src.is_file():
+    wmapro_dst.parent.mkdir(parents=True, exist_ok=True)
+    wmapro_dst.write_bytes(wmapro_src.read_bytes())
+if wmapro_dst.is_file():
+    wmapro_txt = wmapro_dst.read_text("utf-8", "ignore")
+    if "xmaframes_flush" not in wmapro_txt:
+        patch_file = ROOT / "patches/ffmpeg-wmaprodec.patch"
+        if patch_file.is_file():
+            subprocess.check_call(["git", "-C", str(ROOT / "reference/masseffect-nx"), "apply", str(patch_file)])
+            print("Applied patches/ffmpeg-wmaprodec.patch")

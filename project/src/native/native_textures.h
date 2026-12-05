@@ -165,6 +165,8 @@ class TextureCache {
                                             VkFormat format, uint32_t host_swizzle,
                                             VkCommandBuffer commands);
   const ResolveDestination* FindResolveDestination(uint32_t address) const;
+  ResolveDestination* FindResolveDestination(uint32_t address, uint32_t width, uint32_t height,
+                                             VkFormat format, uint32_t host_swizzle);
   // After a resolve wrote dest (transfer writes recorded in commands): brings
   // its sized copies up to date.
   // Reuse only a resident image with no composite or sized destinations to update.

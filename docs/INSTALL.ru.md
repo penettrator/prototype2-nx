@@ -1,4 +1,4 @@
-# Установка Prototype 2 на Nintendo Switch — 1.0
+# Установка Prototype 2 на Nintendo Switch — 1.1
 
 [English](INSTALL.en.md)
 

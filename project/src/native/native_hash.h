@@ -33,6 +33,8 @@ namespace p2::native {
 // trusted twice as long (sampled every 16th frame instead of 8th) and hashed in full every 64th frame
 // instead of 16th. Set once per frame by the renderer; data that ever changed keeps the old intervals.
 inline bool g_p2_light_trust = false;
+// PERF pass 105 / P1 pass 16: static textures/ranges unchanged after 16+ checks extend to 128/512 frames.
+inline bool g_p2_immutable_trust = false;
 
 class ChangeDetector {
  public:
@@ -76,12 +78,13 @@ class ChangeDetector {
   uint64_t Check(const uint8_t* data, size_t size, uint64_t frame, uint64_t stagger,
                  uint64_t& bytes_hashed) {
     const uint32_t trusted_checks = TrustedChecks();
+    const uint32_t max_unchanged = (g_p2_immutable_trust && changes_ == 0) ? 24u : trusted_checks;
     if (unchanged_ >= trusted_checks && (frame + stagger) % TrustedEvery()) {
       return hash_;
     }
     uint64_t sample = Sample(data, size);
     if (unchanged_ >= StableChecks() && sample == sample_ && (frame + stagger) % FullEvery()) {
-      if (unchanged_ < trusted_checks) {
+      if (unchanged_ < max_unchanged) {
         ++unchanged_;
       }
       bytes_hashed += kSamples * kSampleBytes;
@@ -90,7 +93,7 @@ class ChangeDetector {
     uint64_t hash = XXH3_64bits(data, size);
     bytes_hashed += size;
     if (hash == hash_ && checked_) {
-      if (unchanged_ < trusted_checks) {
+      if (unchanged_ < max_unchanged) {
         ++unchanged_;
       }
     } else {
@@ -130,8 +133,14 @@ class ChangeDetector {
   // frame (7% of the ring thread), and the cutscene it was meant for turned
   // out to be decoded correctly into textures that do reach the renderer.
   uint32_t StableChecks() const { return kStableChecks; }
-  uint64_t TrustedEvery() const { return g_p2_light_trust && changes_ == 0 ? 16 : kTrustedEvery; }
-  uint64_t FullEvery() const { return g_p2_light_trust && changes_ == 0 ? 64 : kFullEvery; }
+  uint64_t TrustedEvery() const {
+    if (g_p2_immutable_trust && changes_ == 0 && unchanged_ >= 16) return 128;
+    return g_p2_light_trust && changes_ == 0 ? 16 : kTrustedEvery;
+  }
+  uint64_t FullEvery() const {
+    if (g_p2_immutable_trust && changes_ == 0 && unchanged_ >= 16) return 512;
+    return g_p2_light_trust && changes_ == 0 ? 64 : kFullEvery;
+  }
   uint32_t TrustedChecks() const { return kTrustedChecks; }
 
   uint64_t hash_ = 0;
@@ -150,11 +159,13 @@ template <typename V>
 class FlatMap64 {
  public:
   static constexpr uint64_t kEmpty = ~uint64_t(0);
+  static constexpr uint64_t SafeKey(uint64_t key) { return key == kEmpty ? 0 : key; }
 
   const V* find(uint64_t key) const { return const_cast<FlatMap64*>(this)->find(key); }
 
   V* find(uint64_t key) {
     if (!capacity_) return nullptr;
+    key = SafeKey(key);
     size_t i = Slot(key);
     while (true) {
       if (keys_[i] == key) return &values_[i];
@@ -164,6 +175,7 @@ class FlatMap64 {
   }
 
   V& operator[](uint64_t key) {
+    key = SafeKey(key);
     if ((size_ + 1) * 2 > capacity_) {
       Grow();
     }
@@ -175,6 +187,24 @@ class FlatMap64 {
         values_[i] = V();
         ++size_;
         return values_[i];
+      }
+      i = (i + 1) & (capacity_ - 1);
+    }
+  }
+
+  bool emplace_if_absent(uint64_t key, V value) {
+    key = SafeKey(key);
+    if ((size_ + 1) * 2 > capacity_) {
+      Grow();
+    }
+    size_t i = Slot(key);
+    while (true) {
+      if (keys_[i] == key) return false;
+      if (keys_[i] == kEmpty) {
+        keys_[i] = key;
+        values_[i] = std::move(value);
+        ++size_;
+        return true;
       }
       i = (i + 1) & (capacity_ - 1);
     }
@@ -195,16 +225,28 @@ class FlatMap64 {
     size_ = 0;
   }
 
-  // Keeps only the entries for which keep(value) is true (rebuilds the table at the same capacity).
+  // Keeps only the entries for which keep(value) is true and shrinks capacity to match the kept set.
   template <typename F>
   void retain(F&& keep) {
-    std::vector<uint64_t> old_keys = std::move(keys_);
-    std::vector<V> old_values = std::move(values_);
-    keys_.assign(old_keys.size(), kEmpty);
-    values_.assign(old_keys.size(), V());
+    if (keys_.empty()) return;
+    std::vector<std::pair<uint64_t, V>> kept;
+    kept.reserve(size_ / 4 + 64);
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      if (keys_[i] != kEmpty && keep(values_[i])) {
+        kept.emplace_back(keys_[i], std::move(values_[i]));
+      }
+    }
+    size_t new_cap = 1024;
+    while (new_cap < kept.size() * 2 && new_cap < keys_.size()) {
+      new_cap <<= 1;
+    }
+    keys_.assign(new_cap, kEmpty);
+    values_.assign(new_cap, V());
+    capacity_ = new_cap;
+    shift_ = 64 - uint32_t(std::countr_zero(uint64_t(new_cap)));
     size_ = 0;
-    for (size_t i = 0; i < old_keys.size(); ++i) {
-      if (old_keys[i] != kEmpty && keep(old_values[i])) (*this)[old_keys[i]] = std::move(old_values[i]);
+    for (auto& kv : kept) {
+      (*this)[kv.first] = std::move(kv.second);
     }
   }
 

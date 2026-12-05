@@ -1765,6 +1765,15 @@ ResolveDestination* ReuseDestination(ResolveDestination& dest, uint32_t width, u
 }
 }  // namespace
 
+ResolveDestination* TextureCache::FindResolveDestination(uint32_t address, uint32_t width,
+                                                         uint32_t height, VkFormat format,
+                                                         uint32_t host_swizzle) {
+  auto& im = *impl_;
+  auto it = im.resolve_destinations.find(address);
+  if (it == im.resolve_destinations.end()) return nullptr;
+  return ReuseDestination(*it->second, width, height, format, host_swizzle, im.frame);
+}
+
 ResolveDestination* TextureCache::ReuseForQueuedCopy(uint32_t address, uint32_t width,
                                                      uint32_t height, VkFormat format,
                                                      uint32_t host_swizzle) {

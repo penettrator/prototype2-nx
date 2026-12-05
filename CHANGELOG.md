@@ -1,3 +1,19 @@
+# Prototype 2 — 1.1
+
+## Русский
+
+- Обновлённый драйвер Vulkan (Mesa NVK Turbo v10): переработаны аллокатор памяти, пулы дескрипторов, отправка командных буферов, опрос fence, барьеры и кэш состояния конвейера.
+- Ускорен звук XMA: прямое декодирование без лишних аллокаций, хирургический сброс состояния декодера и быстрый путь пакетов/пробуждения.
+- Оптимизации рендерера и CPU: устранение повторных resolve-копий (`p2_native_resolve_dedup_apply`), кэши передних буферов/индексов/вершин/текстур, пропуск лишних проходов глубины и слива теней, NEON-ускорение скининга и записи констант.
+- Внутреннее разрешение настроено на 700×392 с FSR 1 и смещением LOD текстур `1.5`; диагностика и проверочные счётчики выключены.
+
+## English
+
+- Updated Vulkan driver (Mesa NVK Turbo v10) with faster memory allocation, descriptor pools, command submission, fence polling, barriers, and pipeline state caching.
+- Faster XMA audio: zero-alloc direct decoding, surgical decoder state reset, and fast packet/wake paths.
+- Renderer and CPU optimizations: duplicate color resolve elimination (`p2_native_resolve_dedup_apply`), vertex/index/texture front caches, skipped redundant depth prepass/shadow drain stages, and NEON-accelerated skinning and constant writes.
+- Internal resolution set to 700×392 with FSR 1 and texture LOD bias `1.5`; diagnostics and verification counters disabled.
+
 # Prototype 2 — 1.0
 
 ## Русский
